@@ -687,6 +687,7 @@ public:
 	static CBreakpoint*		FindOtherActiveBreakpoint(PhysPt adr, CBreakpoint* skip);
 	static bool				IsBreakpoint		(uint16_t seg, uint32_t off);
 	static bool				DeleteBreakpoint	(uint16_t seg, uint32_t off);
+	static bool				DeleteMemBreakpoint	(uint32_t off);
 	static bool				DeleteBreakpoint		(CBreakpoint* breakpoint);
 	static bool				DeleteByIndex		(uint16_t index);
 	static void				DeleteAll			(void);
@@ -1037,6 +1038,19 @@ bool CBreakpoint::DeleteBreakpoint(uint16_t seg, uint32_t off)
     }
     return false;
 #endif
+}
+
+bool CBreakpoint::DeleteMemBreakpoint(uint32_t off)
+{
+	for (std::list<CBreakpoint*>::iterator i = BPoints.begin(); i != BPoints.end(); ++i) {
+		CBreakpoint* bp = (*i);
+		if (bp->GetType() == BKPNT_MEMORY_LINEAR && bp->GetOffset() == off) {
+			(BPoints.erase)(i);
+			delete bp;
+			return true;
+		}
+	}
+	return false;
 }
 
 #if defined(C_DOSBOX_AGENT)
@@ -7005,6 +7019,30 @@ uint32_t DEBUG_GetRegister(int reg) {
      }
      DEBUG_ShowMsg("Removing Breakpoint at linear %x (%04X:%04X)", address, seg, off);
      return CBreakpoint::DeleteBreakpoint(seg, off);
+ }
+
+ bool DEBUG_SetMemBreakpoint(uint32_t address) {
+     if (cpu.pmode && !(reg_flags & FLAG_VM)) {
+         DEBUG_ShowMsg("Refusing memory breakpoint at linear %x: protected mode is not supported", address);
+         return false;
+     }
+     if (address > GDB_BP_MAX_LINEAR) {
+         DEBUG_ShowMsg("Refusing memory breakpoint at linear %x: outside real-mode addressable memory", address);
+         return false;
+     }
+     uint8_t value = mem_readb((PhysPt)address);
+     CBreakpoint* bp = CBreakpoint::AddMemBreakpoint(0, address);
+     if (!bp) return false;
+     bp->SetType(BKPNT_MEMORY_LINEAR);
+     bp->SetValue(value);
+     DEBUG_ShowMsg("Adding memory breakpoint at linear %x", address);
+     return true;
+ }
+
+ bool DEBUG_RemoveMemBreakpoint(uint32_t address) {
+     if (address > GDB_BP_MAX_LINEAR) return false;
+     DEBUG_ShowMsg("Removing memory breakpoint at linear %x", address);
+     return CBreakpoint::DeleteMemBreakpoint(address);
  }
 
 #if C_REMOTEDEBUG

@@ -666,7 +666,23 @@ void GDBServer::handle_breakpoint(const std::string& args) {
     int bp_type = std::stoi(args.substr(1, comma1 - 1));
     uint32_t address = std::stoul(args.substr(comma1 + 1, comma2 - comma1 - 1), nullptr, 16);
 
-    if (bp_type != 0) {  // Only software breakpoints supported
+    /* Z2/z2 are byte-granular write watchpoints.  The debugger watches a
+     * byte by comparing its value at instruction boundaries, so the stop is
+     * after the write.  Z3/Z4 (read/access) are not supported here. */
+    if (bp_type == 2) {
+        uint32_t length = 1;
+        if (comma2 + 1 < args.size())
+            length = std::stoul(args.substr(comma2 + 1), nullptr, 16);
+        bool success = length != 0;
+        for (uint32_t i = 0; success && i < length; i++) {
+            success = (type == 'Z') ? DEBUG_SetMemBreakpoint(address + i)
+                                    : DEBUG_RemoveMemBreakpoint(address + i);
+        }
+        send_packet(success ? "OK" : "E01");
+        return;
+    }
+
+    if (bp_type != 0) {  // Only software breakpoints and Z2 watchpoints
         send_packet("");
         return;
     }
