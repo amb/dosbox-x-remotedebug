@@ -21,6 +21,8 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <string>
+#include <vector>
 #include "dosbox.h"
 #if defined (WIN32)
 #include <d3d9.h>
@@ -1119,6 +1121,47 @@ static uint8_t * VGA_Draw_Xlat32_VGA_CRTC_bmode_Line(Bitu vidstart, Bitu line) {
 static void VGA_RawDraw_Xlat32_Linear_Line(uint8_t *dst,Bitu vidstart, Bitu /*line*/) {
     for(Bitu i = 0; i < vga.draw.width; i++)
         dst[i]=vga.draw.linear_base[(vidstart+i)&vga.draw.linear_mask];
+}
+
+/* One frame of palette indices, rendered exactly as the emulator renders it,
+ * for a remote debug client that wants the screen at a stop.  The raw line
+ * renderer is the display's own: it reads vga.mem.linear with the CRTC's
+ * start address and line stride, so a client does not have to know the
+ * chained-mode address remapping (the CPU's view of A0000 is not the
+ * image).  Only the 8-bit modes are supported; return false otherwise. */
+bool VGA_RenderIndexedFrame(std::vector<uint8_t>& out, unsigned int& width,
+                            unsigned int& height, std::string& error) {
+    if (VGA_DrawRawLine == NULL) {
+        error = "the raw line renderer is not available in this video mode";
+        return false;
+    }
+    if (vga.draw.bpp != 8 && vga.mode != M_VGA && vga.mode != M_LIN8) {
+        error = "only 8-bit VGA modes can be rendered as indices";
+        return false;
+    }
+    const unsigned int line_total =
+        vga.draw.address_line_total ? (unsigned int)vga.draw.address_line_total : 1u;
+    width = (unsigned int)vga.draw.width;
+    height = (unsigned int)vga.draw.height / line_total;
+    if (width == 0 || height == 0) {
+        error = "the display has no size";
+        return false;
+    }
+    out.assign((size_t)width * height, 0);
+    /* The renderer's start address, computed as VGA_DrawFrame does for the
+     * 8-bit modes: the CRTC start address in its own units, then the byte
+     * panning shift.  Without this the frame starts at the wrong place in
+     * vga.mem.linear. */
+    Bitu address = vga.config.real_start;
+    if (vga.mode == M_VGA) address *= (Bitu)1u << vga.config.addr_shift;
+    address += vga.draw.bytes_skip;
+    address *= vga.draw.byte_panning_shift ? vga.draw.byte_panning_shift : 1u;
+    address += vga.draw.panning;
+    for (unsigned int y = 0; y < height; y++) {
+        VGA_DrawRawLine(&out[(size_t)y * width], address, 0);
+        address += vga.draw.address_add;
+    }
+    return true;
 }
 
 static uint8_t * VGA_Draw_Xlat32_Linear_Line(Bitu vidstart, Bitu /*line*/) {

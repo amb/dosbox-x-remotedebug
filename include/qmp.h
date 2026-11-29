@@ -121,6 +121,8 @@ private:
     void handle_input_send_event(const std::string& cmd);
     void handle_query_commands();
     void handle_memdump(const std::string& cmd);
+    void handle_vga_frame(const std::string& cmd);
+    void handle_vga_palette(const std::string& cmd);
     void handle_screendump(const std::string& cmd);
     void handle_savestate(const std::string& cmd);
     void handle_loadstate(const std::string& cmd);

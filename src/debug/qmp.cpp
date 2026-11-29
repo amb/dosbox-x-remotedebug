@@ -34,6 +34,7 @@
 #include "debug.h"
 #include "hardware.h"
 #include "mouse.h"
+#include "vga.h"
 
 static QMPServer* qmpServer = nullptr;
 
@@ -542,6 +543,10 @@ const std::vector<QMPServer::CommandTableEntry>& QMPServer::command_table() {
          [](QMPServer& s, const std::string&) { s.handle_query_status(); }},
         {"memdump",
          [](QMPServer& s, const std::string& c) { s.handle_memdump(c); }},
+        {"vga-frame",
+         [](QMPServer& s, const std::string& c) { s.handle_vga_frame(c); }},
+        {"vga-palette",
+         [](QMPServer& s, const std::string& c) { s.handle_vga_palette(c); }},
         {"screendump",
          [](QMPServer& s, const std::string& c) { s.handle_screendump(c); }},
         {"savestate",
@@ -931,6 +936,133 @@ void QMPServer::handle_memdump(const std::string& cmd) {
                  << "\", \"size\": " << size << "}}\r\n";
     }
 
+    send_response(response.str());
+}
+
+void QMPServer::handle_vga_frame(const std::string& cmd) {
+    // The visible frame as palette indices, rendered by the display's own
+    // raw line renderer while the CPU is halted.
+    std::string args_str = extract_string(cmd, "arguments");
+    if (args_str.empty()) {
+        size_t args_pos = cmd.find("\"arguments\"");
+        if (args_pos != std::string::npos) {
+            size_t brace = cmd.find("{", args_pos);
+            if (brace != std::string::npos) {
+                int depth = 1;
+                size_t end = brace + 1;
+                while (end < cmd.size() && depth > 0) {
+                    if (cmd[end] == '{') depth++;
+                    else if (cmd[end] == '}') depth--;
+                    end++;
+                }
+                args_str = cmd.substr(brace, end - brace);
+            }
+        }
+    }
+    std::string file = extract_string(args_str, "file");
+    if (file.empty()) {
+        send_error("GenericError", "vga-frame needs a 'file' argument");
+        return;
+    }
+    if (!DEBUG_IsCpuPausedForDebug() && !EMULATOR_IsPaused()) {
+        send_error("GenericError",
+                   "vga-frame requires the CPU to be stopped for debugging; "
+                   "halt via GDB or QMP stop first");
+        return;
+    }
+    std::vector<uint8_t> frame;
+    unsigned int width = 0, height = 0;
+    std::string error;
+    if (!VGA_RenderIndexedFrame(frame, width, height, error)) {
+        send_error("GenericError", "vga-frame: " + error);
+        return;
+    }
+    FILE* f = fopen(file.c_str(), "wb");
+    if (f == nullptr) {
+        send_error("GenericError", "Failed to open frame file: " + file);
+        return;
+    }
+    size_t wrote = fwrite(frame.data(), 1, frame.size(), f);
+    fclose(f);
+    if (wrote != frame.size()) {
+        send_error("GenericError", "Failed to write frame file: " + file);
+        return;
+    }
+    std::ostringstream response;
+    response << "{\"return\": {\"file\": \"" << json_escape(file)
+             << "\", \"size\": " << frame.size()
+             << ", \"width\": " << width
+             << ", \"height\": " << height
+             << ", \"mode\": " << (int)vga.mode
+             << ", \"start\": " << vga.config.real_start
+             << ", \"display_start\": " << vga.config.display_start
+             << ", \"address\": " << vga.draw.address
+             << ", \"address_line\": " << vga.draw.address_line
+             << ", \"address_line_total\": " << vga.draw.address_line_total
+             << ", \"address_add\": " << vga.draw.address_add
+             << ", \"linear_mask\": " << vga.draw.linear_mask
+             << ", \"panning\": " << vga.draw.panning
+             << "}}\r\n";
+    send_response(response.str());
+}
+
+void QMPServer::handle_vga_palette(const std::string& cmd) {
+    // The optional file argument: the DAC's 256 RGB triples written there
+    // (768 bytes), or returned base64-encoded when it is absent.
+    std::string args_str = extract_string(cmd, "arguments");
+    if (args_str.empty()) {
+        size_t args_pos = cmd.find("\"arguments\"");
+        if (args_pos != std::string::npos) {
+            size_t brace = cmd.find("{", args_pos);
+            if (brace != std::string::npos) {
+                int depth = 1;
+                size_t end = brace + 1;
+                while (end < cmd.size() && depth > 0) {
+                    if (cmd[end] == '{') depth++;
+                    else if (cmd[end] == '}') depth--;
+                    end++;
+                }
+                args_str = cmd.substr(brace, end - brace);
+            }
+        }
+    }
+    std::string file = extract_string(args_str, "file");
+
+    /* Like memdump, this reads emulator state from the socket thread, so it
+     * needs the CPU quiescent: a GDB halt or a QMP stop. */
+    if (!DEBUG_IsCpuPausedForDebug() && !EMULATOR_IsPaused()) {
+        send_error("GenericError",
+                   "vga-palette requires the CPU to be stopped for debugging; "
+                   "halt via GDB or QMP stop first");
+        return;
+    }
+
+    std::vector<uint8_t> palette(256 * 3);
+    VGA_DAC_GetPalette(palette.data());
+
+    if (file.empty()) {
+        std::string b64 = base64_encode(palette);
+        std::ostringstream response;
+        response << "{\"return\": {\"data\": \"" << b64
+                 << "\", \"size\": " << palette.size() << "}}\r\n";
+        send_response(response.str());
+        return;
+    }
+
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        send_error("GenericError", "Failed to open palette file: " + file);
+        return;
+    }
+    out.write(reinterpret_cast<const char*>(palette.data()), palette.size());
+    out.close();
+    if (!out) {
+        send_error("GenericError", "Failed to write palette file: " + file);
+        return;
+    }
+    std::ostringstream response;
+    response << "{\"return\": {\"file\": \"" << json_escape(file)
+             << "\", \"size\": " << palette.size() << "}}\r\n";
     send_response(response.str());
 }
 

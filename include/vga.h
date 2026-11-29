@@ -23,6 +23,8 @@
 #include "pic.h"
 
 #include <math.h> /* for fabs */
+#include <string>
+#include <vector>
 
 #define VGA_LFB_MAPPED
 
@@ -760,6 +762,10 @@ void VGA_ChangedBank(void);
 /* Some DAC/Attribute functions */
 void VGA_DAC_CombineColor(uint8_t attr,uint8_t pal);
 void VGA_DAC_SetEntry(Bitu entry,uint8_t red,uint8_t green,uint8_t blue);
+void VGA_DAC_GetPalette(uint8_t *out);  /* 256 RGB triples, expanded to 8 bits */
+/* One frame of palette indices as the renderer draws it (false: unsupported). */
+bool VGA_RenderIndexedFrame(std::vector<uint8_t> &out, unsigned int &width,
+                            unsigned int &height, std::string &error);
 void VGA_ATTR_SetPalette(uint8_t index,uint8_t val);
 
 typedef enum {CGA, EGA, MONO} EGAMonitorMode;

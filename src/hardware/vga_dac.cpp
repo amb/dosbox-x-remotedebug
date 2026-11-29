@@ -439,6 +439,23 @@ void VGA_DAC_SetEntry(Bitu entry,uint8_t red,uint8_t green,uint8_t blue) {
             VGA_DAC_SendColor( i, i );
 }
 
+/* The DAC's colours as the renderer uses them: 256 RGB triples expanded
+ * from the DAC's own bit depth (6 bits normally, 8 when vga_8bit_dac is
+ * set).  For debug clients that render video memory themselves: the
+ * emulator's framebuffer is not the guest's state, and rendering it on
+ * demand would need the emulation thread, which a debug stop holds. */
+void VGA_DAC_GetPalette(uint8_t *out) {
+    const uint8_t dacshift = vga_8bit_dac ? 0u : 2u;
+    const uint8_t dacshl = dacshift;
+    const uint8_t dacshr = 8u - (dacshift * 2u);
+    const uint8_t dacmask = (0x100 >> dacshift) - 1u;
+    for (unsigned int i = 0; i < 256; i++) {
+        out[i * 3 + 0] = dacexpand(vga.dac.rgb[i].red & dacmask, dacshl, dacshr);
+        out[i * 3 + 1] = dacexpand(vga.dac.rgb[i].green & dacmask, dacshl, dacshr);
+        out[i * 3 + 2] = dacexpand(vga.dac.rgb[i].blue & dacmask, dacshl, dacshr);
+    }
+}
+
 void VGA_SetupDAC(void) {
     vga.dac.first_changed=256;
     vga.dac.bits=6;
