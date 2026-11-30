@@ -1733,6 +1733,11 @@ void PauseDOSBoxLoop(Bitu /*unused*/) {
          * Every iteration, not just on timeout: with the dummy video driver
          * SDL can return events continuously. */
         DEBUG_CheckGDBStep();
+        /* A QMP savestate/loadstate request is serviced from the emulation
+         * loop, which is not iterating while the pause loop owns the CPU.
+         * Without this, `stop` then `savestate`/`loadstate` waits out its
+         * 30 s timeout instead of running while the guest is halted. */
+        SAVESTATE_CheckPendingRequest();
         if (DEBUG_GDBTakeResumeRequest()) {
             is_paused = false;
             GFX_SetTitle(-1, -1, -1, false);
