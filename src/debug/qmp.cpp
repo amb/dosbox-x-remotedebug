@@ -1194,33 +1194,17 @@ void QMPServer::handle_savestate(const std::string& cmd) {
     // Request save state (async, processed by main thread)
     SAVESTATE_RequestSave(file);
 
-    // Wait for completion with timeout
-    const int timeout_ms = 30000;  // 30 second timeout for save
-    const int poll_interval_ms = 100;
-    int waited = 0;
-
-    while (SAVESTATE_IsPending() && waited < timeout_ms) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(poll_interval_ms));
-        waited += poll_interval_ms;
-    }
-
-    if (waited >= timeout_ms) {
+    std::string error;
+    if (!SAVESTATE_WaitForCompletion(error, 30000)) {
         send_error("GenericError", "Save state operation timed out");
         return;
     }
-
-    // Check result
-    std::string error;
-    if (SAVESTATE_IsComplete(error)) {
-        if (error.empty()) {
-            std::ostringstream response;
-            response << "{\"return\": {\"file\": \"" << json_escape(file) << "\"}}\r\n";
-            send_response(response.str());
-        } else {
-            send_error("GenericError", error);
-        }
+    if (error.empty()) {
+        std::ostringstream response;
+        response << "{\"return\": {\"file\": \"" << json_escape(file) << "\"}}\r\n";
+        send_response(response.str());
     } else {
-        send_error("GenericError", "Save state failed - unknown error");
+        send_error("GenericError", error);
     }
 }
 
@@ -1261,33 +1245,17 @@ void QMPServer::handle_loadstate(const std::string& cmd) {
     // Request load state (async, processed by main thread)
     SAVESTATE_RequestLoad(file);
 
-    // Wait for completion with timeout
-    const int timeout_ms = 30000;  // 30 second timeout for load
-    const int poll_interval_ms = 100;
-    int waited = 0;
-
-    while (SAVESTATE_IsPending() && waited < timeout_ms) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(poll_interval_ms));
-        waited += poll_interval_ms;
-    }
-
-    if (waited >= timeout_ms) {
+    std::string error;
+    if (!SAVESTATE_WaitForCompletion(error, 30000)) {
         send_error("GenericError", "Load state operation timed out");
         return;
     }
-
-    // Check result
-    std::string error;
-    if (SAVESTATE_IsComplete(error)) {
-        if (error.empty()) {
-            std::ostringstream response;
-            response << "{\"return\": {\"file\": \"" << json_escape(file) << "\"}}\r\n";
-            send_response(response.str());
-        } else {
-            send_error("GenericError", error);
-        }
+    if (error.empty()) {
+        std::ostringstream response;
+        response << "{\"return\": {\"file\": \"" << json_escape(file) << "\"}}\r\n";
+        send_response(response.str());
     } else {
-        send_error("GenericError", "Load state failed - unknown error");
+        send_error("GenericError", error);
     }
 }
 

@@ -506,6 +506,9 @@ void SAVESTATE_RequestLoad(const std::string& filepath);
 bool SAVESTATE_IsPending();
 bool SAVESTATE_IsComplete(std::string& error_out);
 bool SAVESTATE_CheckPendingRequest();
+/* Wait for the emulation thread to service the last request.  Returns false
+ * on timeout; otherwise error_out is empty on success. */
+bool SAVESTATE_WaitForCompletion(std::string& error_out, int timeout_ms);
 #endif
 
 #if defined (WIN32)
