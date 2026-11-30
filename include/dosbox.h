@@ -373,6 +373,15 @@ public:
 
     void save   (size_t slot);       //throw (Error)
     void load   (size_t slot) const; //throw (Error)
+
+    /* In-memory slots, for a remote client searching over states: the
+     * components' bytes kept by name in this process -- no zip, no file.
+     * With a base (a full slot), only the 4 KiB pages that differ from it
+     * are kept.  A base others depend on cannot be replaced or dropped. */
+    void saveMem(const std::string& name, const std::string& base); //throw (Error)
+    void loadMem(const std::string& name) const;                    //throw (Error)
+    void dropMem(const std::string& name);                          //throw (Error)
+    size_t memBytes(const std::string& name) const;
     bool isEmpty(size_t slot) const;
     void removeState(size_t slot) const;
     std::string getName(size_t slot, bool nl=false) const;
@@ -503,6 +512,11 @@ void readString(std::istream& stream, std::string& data)
 // Async save/load state API for QMP
 void SAVESTATE_RequestSave(const std::string& filepath);
 void SAVESTATE_RequestLoad(const std::string& filepath);
+/* In-memory slots: op is "save", "load" or "drop"; base only for "save".
+ * After completion, SAVESTATE_LastBytes() is the slot's stored size. */
+void SAVESTATE_RequestMem(const std::string& op, const std::string& name,
+                          const std::string& base);
+size_t SAVESTATE_LastBytes();
 bool SAVESTATE_IsPending();
 bool SAVESTATE_IsComplete(std::string& error_out);
 bool SAVESTATE_CheckPendingRequest();

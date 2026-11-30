@@ -553,6 +553,12 @@ const std::vector<QMPServer::CommandTableEntry>& QMPServer::command_table() {
          [](QMPServer& s, const std::string& c) { s.handle_savestate(c); }},
         {"loadstate",
          [](QMPServer& s, const std::string& c) { s.handle_loadstate(c); }},
+        {"savestate-mem",
+         [](QMPServer& s, const std::string& c) { s.handle_statemem("save", c); }},
+        {"loadstate-mem",
+         [](QMPServer& s, const std::string& c) { s.handle_statemem("load", c); }},
+        {"dropstate-mem",
+         [](QMPServer& s, const std::string& c) { s.handle_statemem("drop", c); }},
         {"stop",
          [](QMPServer& s, const std::string&) { s.handle_stop(); }},
         {"cont",
@@ -1206,6 +1212,50 @@ void QMPServer::handle_savestate(const std::string& cmd) {
     } else {
         send_error("GenericError", error);
     }
+}
+
+/* In-memory state slots (SaveState::saveMem/loadMem/dropMem): "name", and
+ * for savestate-mem an optional "base" (a full slot) to store a diff
+ * against.  Like memdump, these need the CPU stopped; like savestate, the
+ * work is done by the emulation thread. */
+void QMPServer::handle_statemem(const std::string& op, const std::string& cmd) {
+    std::string args_str = extract_string(cmd, "arguments");
+    if (args_str.empty()) {
+        size_t args_pos = cmd.find("\"arguments\"");
+        if (args_pos != std::string::npos) {
+            size_t brace = cmd.find("{", args_pos);
+            if (brace != std::string::npos) {
+                int depth = 1;
+                size_t end = brace + 1;
+                while (end < cmd.size() && depth > 0) {
+                    if (cmd[end] == '{') depth++;
+                    else if (cmd[end] == '}') depth--;
+                    end++;
+                }
+                args_str = cmd.substr(brace, end - brace);
+            }
+        }
+    }
+    std::string name = extract_string(args_str, "name");
+    if (name.empty()) {
+        send_error("GenericError", "Missing required 'name' argument");
+        return;
+    }
+    std::string base = op == "save" ? extract_string(args_str, "base") : std::string();
+    SAVESTATE_RequestMem(op, name, base);
+    std::string error;
+    if (!SAVESTATE_WaitForCompletion(error, 30000)) {
+        send_error("GenericError", "State slot operation timed out");
+        return;
+    }
+    if (!error.empty()) {
+        send_error("GenericError", error);
+        return;
+    }
+    std::ostringstream response;
+    response << "{\"return\": {\"name\": \"" << json_escape(name) << "\", \"bytes\": "
+             << SAVESTATE_LastBytes() << "}}\r\n";
+    send_response(response.str());
 }
 
 void QMPServer::handle_loadstate(const std::string& cmd) {

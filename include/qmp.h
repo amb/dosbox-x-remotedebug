@@ -126,6 +126,8 @@ private:
     void handle_screendump(const std::string& cmd);
     void handle_savestate(const std::string& cmd);
     void handle_loadstate(const std::string& cmd);
+    // savestate-mem / loadstate-mem / dropstate-mem: in-memory slots
+    void handle_statemem(const std::string& op, const std::string& cmd);
     void handle_stop();
     void handle_cont();
     void handle_system_reset(const std::string& cmd);

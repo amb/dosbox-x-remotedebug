@@ -7,6 +7,8 @@
 #include <cstring>
 #include <fstream>
 #include <chrono>
+#include <map>
+#include <sstream>
 #include "SDL.h"
 #include "menu.h"
 #include "shell.h"
@@ -65,7 +67,7 @@ static const char *SAVESTATE_FORMAT = "2";
 #include <mutex>
 #include <condition_variable>
 
-enum class SaveStateRequest { NONE, SAVE, LOAD };
+enum class SaveStateRequest { NONE, SAVE, LOAD, SAVE_MEM, LOAD_MEM, DROP_MEM };
 static std::atomic<SaveStateRequest> pending_savestate_request{SaveStateRequest::NONE};
 static std::string pending_savestate_path;
 static std::string savestate_result_error;
@@ -380,6 +382,27 @@ void SAVESTATE_RequestLoad(const std::string& filepath) {
     pending_savestate_request.store(SaveStateRequest::LOAD);
 }
 
+// In-memory slot requests (called from QMP thread)
+static std::string pending_savestate_base;
+static size_t savestate_result_bytes = 0;
+void SAVESTATE_RequestMem(const std::string& op, const std::string& name,
+                          const std::string& base) {
+    std::lock_guard<std::mutex> lock(savestate_mutex);
+    pending_savestate_path = name;
+    pending_savestate_base = base;
+    savestate_result_error.clear();
+    savestate_result_bytes = 0;
+    savestate_request_complete.store(false);
+    pending_savestate_request.store(op == "save" ? SaveStateRequest::SAVE_MEM
+                                    : op == "load" ? SaveStateRequest::LOAD_MEM
+                                                   : SaveStateRequest::DROP_MEM);
+}
+
+size_t SAVESTATE_LastBytes() {
+    std::lock_guard<std::mutex> lock(savestate_mutex);
+    return savestate_result_bytes;
+}
+
 // Check if request is still pending
 bool SAVESTATE_IsPending() {
     return pending_savestate_request.load() != SaveStateRequest::NONE;
@@ -438,9 +461,23 @@ bool SAVESTATE_CheckPendingRequest() {
      * function returns. */
     SaveStateDialogSuppressor no_dialogs;
 
+    std::string base;
+    {
+        std::lock_guard<std::mutex> lock(savestate_mutex);
+        base = pending_savestate_base;
+    }
+    size_t bytes = 0;
     std::string error;
     try {
-        if (req == SaveStateRequest::SAVE) {
+        if (req == SaveStateRequest::SAVE_MEM) {
+            SaveState::instance().saveMem(filepath, base);
+            bytes = SaveState::instance().memBytes(filepath);
+        } else if (req == SaveStateRequest::LOAD_MEM) {
+            SaveState::instance().loadMem(filepath);
+            bytes = SaveState::instance().memBytes(filepath);
+        } else if (req == SaveStateRequest::DROP_MEM) {
+            SaveState::instance().dropMem(filepath);
+        } else if (req == SaveStateRequest::SAVE) {
             LOG_MSG("SAVESTATE: Saving to file: %s", filepath.c_str());
             SaveState::instance().save(0);  // Slot doesn't matter when use_save_file is true
         } else if (req == SaveStateRequest::LOAD) {
@@ -474,6 +511,7 @@ bool SAVESTATE_CheckPendingRequest() {
     {
         std::lock_guard<std::mutex> lock(savestate_mutex);
         savestate_result_error = error;
+        savestate_result_bytes = bytes;
     }
     pending_savestate_request.store(SaveStateRequest::NONE);
     savestate_request_complete.store(true);
@@ -592,6 +630,118 @@ int zipOutOpenFile(zipFile zf,const char *zfname,zip_fileinfo &zi,const bool com
 		opt_compress_level,0,
 		-MAX_WBITS, DEF_MEM_LEVEL, Z_DEFAULT_STRATEGY,
 		NULL/*password*/,0/*crcFile*/,1/*zip64*/);
+}
+
+// ---- in-memory slots ------------------------------------------------------
+namespace {
+struct MemSlot {
+    std::string base;                          // empty: full
+    std::map<std::string, std::string> comps;  // component -> bytes (or diff)
+    size_t bytes = 0;
+};
+std::map<std::string, MemSlot> mem_slots;
+const size_t MEM_PAGE = 4096;
+
+void put32(std::string& out, uint32_t v) {
+    char b[4] = {char(v), char(v >> 8), char(v >> 16), char(v >> 24)};
+    out.append(b, 4);
+}
+uint32_t get32(const std::string& in, size_t at) {
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(in.data() + at);
+    return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+}
+
+/* full as a diff against base: its size, then (offset, length, bytes) for
+ * every MEM_PAGE-sized run that differs (or lies past base's end). */
+std::string diff_encode(const std::string& base, const std::string& full) {
+    std::string out;
+    put32(out, uint32_t(full.size()));
+    for (size_t off = 0; off < full.size(); off += MEM_PAGE) {
+        size_t len = std::min(MEM_PAGE, full.size() - off);
+        if (off + len <= base.size() && memcmp(full.data() + off, base.data() + off, len) == 0)
+            continue;
+        put32(out, uint32_t(off));
+        put32(out, uint32_t(len));
+        out.append(full, off, len);
+    }
+    return out;
+}
+
+std::string diff_apply(const std::string& base, const std::string& diff) {
+    std::string out(base);
+    out.resize(get32(diff, 0));
+    for (size_t at = 4; at + 8 <= diff.size();) {
+        uint32_t off = get32(diff, at), len = get32(diff, at + 4);
+        at += 8;
+        memcpy(&out[off], diff.data() + at, len);
+        at += len;
+    }
+    return out;
+}
+}  // namespace
+
+void SaveState::saveMem(const std::string& name, const std::string& base) {
+    if (name.empty()) throw Error("a memory slot needs a name");
+    const MemSlot* b = nullptr;
+    if (!base.empty()) {
+        auto it = mem_slots.find(base);
+        if (it == mem_slots.end()) throw Error("no memory slot '" + base + "' to diff against");
+        if (!it->second.base.empty()) throw Error("base '" + base + "' is itself a diff");
+        if (base == name) throw Error("a slot cannot be its own base");
+        b = &it->second;
+    }
+    for (const auto& s : mem_slots)
+        if (s.second.base == name)
+            throw Error("slot '" + name + "' is the base of '" + s.first + "'");
+    MemSlot slot;
+    slot.base = base;
+    for (CompEntry::iterator i = components.begin(); i != components.end(); ++i) {
+        std::ostringstream ss(std::ios::out | std::ios::binary);
+        i->second.comp.getBytes(ss);
+        std::string full = ss.str();
+        if (b) {
+            auto bc = b->comps.find(i->first);
+            full = diff_encode(bc == b->comps.end() ? std::string() : bc->second, full);
+        }
+        slot.bytes += full.size();
+        slot.comps[i->first] = std::move(full);
+    }
+    mem_slots[name] = std::move(slot);
+}
+
+void SaveState::loadMem(const std::string& name) const {
+    auto it = mem_slots.find(name);
+    if (it == mem_slots.end()) throw Error("no memory slot '" + name + "'");
+    const MemSlot& slot = it->second;
+    const MemSlot* b = nullptr;
+    if (!slot.base.empty()) {
+        auto bt = mem_slots.find(slot.base);
+        if (bt == mem_slots.end()) throw Error("the base of '" + name + "' is gone");
+        b = &bt->second;
+    }
+    for (CompEntry::const_iterator i = components.begin(); i != components.end(); ++i) {
+        auto c = slot.comps.find(i->first);
+        if (c == slot.comps.end()) throw Error("slot '" + name + "' lacks " + i->first);
+        std::string full = c->second;
+        if (b) {
+            auto bc = b->comps.find(i->first);
+            full = diff_apply(bc == b->comps.end() ? std::string() : bc->second, c->second);
+        }
+        std::istringstream ss(full, std::ios::in | std::ios::binary);
+        i->second.comp.setBytes(ss);
+    }
+}
+
+void SaveState::dropMem(const std::string& name) {
+    for (const auto& s : mem_slots)
+        if (s.second.base == name)
+            throw Error("slot '" + name + "' is the base of '" + s.first + "'");
+    mem_slots.erase(name);
+}
+
+size_t SaveState::memBytes(const std::string& name) const {
+    auto it = mem_slots.find(name);
+    return it == mem_slots.end() ? 0 : it->second.bytes;
 }
 
 void SaveState::save(size_t slot) { //throw (Error)
