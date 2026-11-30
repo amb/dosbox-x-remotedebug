@@ -1462,14 +1462,10 @@ void POD_Save_CPU_Paging( std::ostream& stream )
 //	WRITE_POD( &paging.wp, paging.wp );
 	WRITE_POD( &paging.base, paging.base );
 
-	WRITE_POD( &paging.tlb.read, paging.tlb.read );
-	WRITE_POD( &paging.tlb.write, paging.tlb.write );
-	WRITE_POD( &paging.tlb.phys_page, paging.tlb.phys_page );
-
-	WRITE_POD( &paging.links, paging.links );
-//	WRITE_POD( &paging.ur_links, paging.ur_links );
-//	WRITE_POD( &paging.krw_links, paging.krw_links );
-//	WRITE_POD( &paging.kr_links, paging.kr_links );
+	/* The TLB arrays are host pointers and cached translations, and the load
+	 * path rebuilds every entry anyway.  Writing them cost 20 MB per snapshot
+	 * (of which deflate could not give back more than ~21 KB); the page links
+	 * table used by PAGING_ClearTLB() is rebuilt with it. */
 
 	WRITE_POD( &paging.firstmb, paging.firstmb );
 	WRITE_POD( &paging.enabled, paging.enabled );
@@ -1484,24 +1480,18 @@ void POD_Load_CPU_Paging( std::istream& stream )
 //	READ_POD( &paging.wp, paging.wp );
 	READ_POD( &paging.base, paging.base );
 
-	READ_POD( &paging.tlb.read, paging.tlb.read );
-	READ_POD( &paging.tlb.write, paging.tlb.write );
-	READ_POD( &paging.tlb.phys_page, paging.tlb.phys_page );
-
-	READ_POD( &paging.links, paging.links );
-//	READ_POD( &paging.ur_links, paging.ur_links );
-//	READ_POD( &paging.krw_links, paging.krw_links );
-//	READ_POD( &paging.kr_links, paging.kr_links );
-
 	READ_POD( &paging.firstmb, paging.firstmb );
 	READ_POD( &paging.enabled, paging.enabled );
 
 	READ_POD( &pf_queue, pf_queue );
 
-	// reset all information
-	paging.links.used = PAGING_LINKS;
-	PAGING_ClearTLB();
-
+	// reset all information: no TLB entry in the state is usable in this
+	// process (they are host pointers), and none was written.
+	paging.links.used = 0;
+	paging.ur_links.used = 0;
+	paging.krw_links.used = 0;
+	paging.kr_links.used = 0;
+	memset( paging.tlb.phys_page, 0, sizeof( paging.tlb.phys_page ) );
 	for( int lcv=0; lcv<TLB_SIZE; lcv++ ) {
 		paging.tlb.read[lcv] = nullptr;
 		paging.tlb.write[lcv] = nullptr;

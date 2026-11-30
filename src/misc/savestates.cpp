@@ -6,6 +6,7 @@
 #include <string>
 #include <cstring>
 #include <fstream>
+#include <chrono>
 #include "SDL.h"
 #include "menu.h"
 #include "shell.h"
@@ -51,6 +52,12 @@ bool auto_save_state=false;
 bool noremark_save_state = false;
 bool force_load_state = false;
 std::string saveloaderr="";
+
+/* The state format, independent of the release version string.  A rebuild of
+ * the same release (this fork, for one) can change a component's byte layout,
+ * and a state loaded across that silently misreads every later component.
+ * Bumped when the fork stopped writing the paging TLB. */
+static const char *SAVESTATE_FORMAT = "2";
 
 #if C_REMOTEDEBUG
 // Async save/load state request mechanism for QMP
@@ -388,6 +395,19 @@ bool SAVESTATE_IsComplete(std::string& error_out) {
     return false;
 }
 
+// Wait until the emulation thread has serviced the last request.  QMP used to
+// poll SAVESTATE_IsPending() every 100 ms, which put a 100 ms floor under
+// every save and load; the completion signal was already there.
+bool SAVESTATE_WaitForCompletion(std::string& error_out, int timeout_ms) {
+    std::unique_lock<std::mutex> lock(savestate_mutex);
+    if (!savestate_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                               [] { return savestate_request_complete.load(); })) {
+        return false;
+    }
+    error_out = savestate_result_error;
+    return true;
+}
+
 // Called from main loop to process pending save/load requests
 bool SAVESTATE_CheckPendingRequest() {
     SaveStateRequest req = pending_savestate_request.load();
@@ -619,19 +639,25 @@ void SaveState::save(size_t slot) { //throw (Error)
 	}
 #endif
 	int errclose;
-	std::string path;
-	bool Get_Custom_SaveDir(std::string& savedir);
-	if(!Get_Custom_SaveDir(path)) {
-        path = working_dir + CROSS_FILESPLIT + "save";
-        Cross::CreateDir(path);
-    }
-    path += CROSS_FILESPLIT;
-
-	std::string temp, save2;
-	std::stringstream slotname;
-	slotname << slot+1;
-	temp=path;
-	std::string save=use_save_file&&savefilename.size()?savefilename:temp+slotname.str()+".sav";
+	std::string save;
+	if (use_save_file && savefilename.size()) {
+		/* A caller that names a file (QMP savestate, a script) needs no slot
+		 * directory.  This used to create one anyway, leaving an empty
+		 * `save/` in the program's own directory for every snapshot taken
+		 * to a path the caller gave. */
+		save = savefilename;
+	} else {
+		std::string path;
+		bool Get_Custom_SaveDir(std::string& savedir);
+		if(!Get_Custom_SaveDir(path)) {
+			path = working_dir + CROSS_FILESPLIT + "save";
+			Cross::CreateDir(path);
+		}
+		path += CROSS_FILESPLIT;
+		std::stringstream slotname;
+		slotname << slot+1;
+		save = path + slotname.str() + ".sav";
+	}
     LOG_MSG("Saving state to slot: %d (%s)", (int)slot + 1, save.c_str());
 
 	zipFile zf;
@@ -658,6 +684,15 @@ void SaveState::save(size_t slot) { //throw (Error)
 		 *             already applies compression. This is to tell the old code that we did not compress the
 		 *             data (the ZIP support code did though). */
 		emulatorversion << std::endl << "No compression";
+
+		if ((errclose=zos.close()) != ZIP_OK) { save_err = true; goto done; }
+	}
+	{
+		zip_fileinfo zi; zipSetCurrentTime(zi);
+		if ((errclose=zipOutOpenFile(zf,"State_Format",zi,compresssaveparts)) != ZIP_OK) { save_err = true; goto done; }
+		zip_ostreambuf zos(zf); std::ostream stateformat(&zos);
+
+		stateformat << SAVESTATE_FORMAT;
 
 		if ((errclose=zos.close()) != ZIP_OK) { save_err = true; goto done; }
 	}
@@ -750,6 +785,7 @@ bool loadstateconfirm(int ind) {
 void SaveState::load(size_t slot) const { //throw (Error)
 	//	if (isEmpty(slot)) return;
 	bool load_err=false;
+	std::string state_format_error;
 	if((MEM_TotalPages()*4096/1024/1024)>1024) {
 		LOG_MSG("Stopped. 1 GB is the maximum memory size for saving/loading states.");
 		notifyError("Unsupported memory size for loading states.", false);
@@ -823,6 +859,34 @@ void SaveState::load(size_t slot) const { //throw (Error)
 				load_err=true;
 				goto done;
 			}
+		}
+
+		if ((err=zis.close()) != ZIP_OK) { load_err=true; goto done; }
+	}
+
+	{
+		/* Refuse a state from another layout, even with force_load_state: the
+		 * version string cannot tell a rebuild from the same release apart,
+		 * and a mismatched component layout silently misreads every later
+		 * component rather than failing. */
+		if ((err=unzLocateFile(zf,"State_Format",1/*case sensitive*/)) != UNZ_OK) {
+			state_format_error = "This savestate predates the state format in this DOSBox-X build; take it again.";
+			LOG_MSG("Aborted. Savestate has no State_Format entry (older build).");
+			load_err=true;
+			goto done;
+		}
+		if ((err=unzGetCurrentFileInfo64(zf,&file_info,NULL,0,NULL,0,NULL,0)) != UNZ_OK) { load_err=true; goto done; }
+		if ((err=unzOpenCurrentFile(zf)) != UNZ_OK) { load_err=true; goto done; }
+		zip_istreambuf zis(zf);
+
+		char buffer[4096];
+		std::streamsize size = zis.xsgetn((zip_istreambuf::char_type*)buffer,sizeof(buffer)-1); buffer[size] = 0;
+		if (strcmp(buffer, SAVESTATE_FORMAT) != 0) {
+			state_format_error = std::string("This savestate's state format (") + buffer +
+				") does not match this build (" + SAVESTATE_FORMAT + "); take it again.";
+			LOG_MSG("Aborted. Savestate state format %s, expected %s.", buffer, SAVESTATE_FORMAT);
+			load_err=true;
+			goto done;
 		}
 
 		if ((err=zis.close()) != ZIP_OK) { load_err=true; goto done; }
@@ -957,7 +1021,7 @@ done:
 	 * notifyError() instead, so the message goes back to the QMP client
 	 * and no dialog is opened. */
 	if (load_err)
-		notifyError(MSG_Get("LOAD_FAILED"));
+		notifyError(state_format_error.empty() ? std::string(MSG_Get("LOAD_FAILED")) : state_format_error);
 	else
 		LOG_MSG("[%s]: Loaded. (Slot %d)", getTime().c_str(), (int)slot+1);
 }
