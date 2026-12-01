@@ -51,6 +51,7 @@ bool DEBUG_RemoveBreakpoint(uint32_t address);
 bool DEBUG_SetMemBreakpoint(uint32_t address);
 bool DEBUG_RemoveMemBreakpoint(uint32_t address);
 bool DEBUG_SaveMemoryBin(const char* filepath, uint32_t address, uint32_t size);
+void DEBUG_ReadMemory(uint32_t address, uint32_t size, uint8_t* out);
 #if C_REMOTEDEBUG
 void DEBUG_StartGDBServer(int port, const char* address);
 void DEBUG_StopGDBServer();

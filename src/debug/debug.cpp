@@ -6490,6 +6490,16 @@ bool DEBUG_SaveMemoryBin(const char* filepath, uint32_t address, uint32_t size) 
 	return true;
 }
 
+/* Guest memory into a buffer, as DEBUG_SaveMemoryBin writes it to a file
+ * (an unmapped byte reads 0): QMP memdump's inline reply, no temp file. */
+void DEBUG_ReadMemory(uint32_t address, uint32_t size, uint8_t* out) {
+	for (uint32_t x = 0; x < size; x++) {
+		uint8_t val;
+		if (mem_readb_checked((PhysPt)(address + x), &val)) val = 0;
+		out[x] = val;
+	}
+}
+
 static void OutputVecTable(char* filename) {
 	FILE* f = fopen(filename, "wt");
 	if (!f)

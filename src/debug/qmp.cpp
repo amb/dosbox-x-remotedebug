@@ -867,25 +867,7 @@ void QMPServer::handle_memdump(const std::string& cmd) {
         return;
     }
 
-    std::string filepath;
-    bool use_temp = file.empty();
-
-    if (use_temp) {
-        // Create temp file
-        filepath = "/tmp/dosbox_memdump_XXXXXX";
-        char* temp_path = strdup(filepath.c_str());
-        int fd = mkstemp(temp_path);
-        if (fd < 0) {
-            free(temp_path);
-            send_error("GenericError", "Failed to create temp file");
-            return;
-        }
-        close(fd);
-        filepath = temp_path;
-        free(temp_path);
-    } else {
-        filepath = file;
-    }
+    bool use_temp = file.empty();  // no file: the bytes come back inline
 
     /* memdump is the only QMP handler that reaches into guest state from
      * the socket thread; savestate, screendump and the input queue all
@@ -905,38 +887,26 @@ void QMPServer::handle_memdump(const std::string& cmd) {
      * consumer. See section 3.1 of
      * docs/superpowers/specs/2026-09-03-dosbox-debug-harness-design.md. */
     if (!DEBUG_IsCpuPausedForDebug() && !EMULATOR_IsPaused()) {
-        if (use_temp) unlink(filepath.c_str());
         send_error("GenericError",
                    "memdump requires the CPU to be stopped for debugging; "
                    "halt via GDB or QMP stop first");
         return;
     }
 
-    // Perform the memory dump
-    if (!DEBUG_SaveMemoryBin(filepath.c_str(), (uint32_t)address, (uint32_t)size)) {
-        if (use_temp) unlink(filepath.c_str());
-        send_error("GenericError", "Failed to dump memory");
-        return;
-    }
-
     std::ostringstream response;
     if (use_temp) {
-        // Read file and return as base64
-        std::ifstream infile(filepath, std::ios::binary);
-        if (!infile) {
-            unlink(filepath.c_str());
-            send_error("GenericError", "Failed to read dump file");
-            return;
-        }
-
-        std::vector<uint8_t> data((std::istreambuf_iterator<char>(infile)),
-                                   std::istreambuf_iterator<char>());
-        infile.close();
-        unlink(filepath.c_str());
-
+        // Read straight into a buffer and return it as base64: a client
+        // polling memory every frame wrote and deleted a temp file each
+        // time (~0.5 GB per emulator over a search run)
+        std::vector<uint8_t> data((size_t)size);
+        DEBUG_ReadMemory((uint32_t)address, (uint32_t)size, data.data());
         std::string b64 = base64_encode(data);
         response << "{\"return\": {\"data\": \"" << b64 << "\", \"size\": " << size << "}}\r\n";
     } else {
+        if (!DEBUG_SaveMemoryBin(file.c_str(), (uint32_t)address, (uint32_t)size)) {
+            send_error("GenericError", "Failed to dump memory");
+            return;
+        }
         // Return file path
         response << "{\"return\": {\"file\": \"" << json_escape(file)
                  << "\", \"size\": " << size << "}}\r\n";
@@ -966,10 +936,7 @@ void QMPServer::handle_vga_frame(const std::string& cmd) {
         }
     }
     std::string file = extract_string(args_str, "file");
-    if (file.empty()) {
-        send_error("GenericError", "vga-frame needs a 'file' argument");
-        return;
-    }
+    // no file: the frame comes back inline (base64 \"data\"), as memdump's bytes
     if (!DEBUG_IsCpuPausedForDebug() && !EMULATOR_IsPaused()) {
         send_error("GenericError",
                    "vga-frame requires the CPU to be stopped for debugging; "
@@ -983,20 +950,24 @@ void QMPServer::handle_vga_frame(const std::string& cmd) {
         send_error("GenericError", "vga-frame: " + error);
         return;
     }
-    FILE* f = fopen(file.c_str(), "wb");
-    if (f == nullptr) {
-        send_error("GenericError", "Failed to open frame file: " + file);
-        return;
-    }
-    size_t wrote = fwrite(frame.data(), 1, frame.size(), f);
-    fclose(f);
-    if (wrote != frame.size()) {
-        send_error("GenericError", "Failed to write frame file: " + file);
-        return;
-    }
     std::ostringstream response;
-    response << "{\"return\": {\"file\": \"" << json_escape(file)
-             << "\", \"size\": " << frame.size()
+    if (file.empty()) {
+        response << "{\"return\": {\"data\": \"" << base64_encode(frame) << "\"";
+    } else {
+        FILE* f = fopen(file.c_str(), "wb");
+        if (f == nullptr) {
+            send_error("GenericError", "Failed to open frame file: " + file);
+            return;
+        }
+        size_t wrote = fwrite(frame.data(), 1, frame.size(), f);
+        fclose(f);
+        if (wrote != frame.size()) {
+            send_error("GenericError", "Failed to write frame file: " + file);
+            return;
+        }
+        response << "{\"return\": {\"file\": \"" << json_escape(file) << "\"";
+    }
+    response << ", \"size\": " << frame.size()
              << ", \"width\": " << width
              << ", \"height\": " << height
              << ", \"mode\": " << (int)vga.mode
