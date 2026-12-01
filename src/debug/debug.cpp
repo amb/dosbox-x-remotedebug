@@ -24,6 +24,7 @@
 #include <cstring>
 #include <ios>
 #include <list>
+#include <unordered_set>
 #include <vector>
 #include <fstream>
 #include <iomanip>
@@ -657,7 +658,7 @@ public:
 	void					SetAddress		(PhysPt adr)				{ location = adr; type = BKPNT_PHYSICAL; };
 	void					SetInt			(uint8_t _intNr, uint16_t ah, uint16_t al)	{ intNr = _intNr; ahValue = ah; alValue = al; type = BKPNT_INTERRUPT; };
 	void					SetOnce			(bool _once)				{ once = _once; };
-	void					SetType			(EBreakpoint _type)			{ type = _type; };
+	void					SetType			(EBreakpoint _type)			{ type = _type; Changed(); };
 	void					SetValue		(uint8_t value)				{ ahValue = value; };
 	void					SetOther		(uint8_t other)				{ alValue = other; };
 
@@ -714,6 +715,18 @@ private:
 
 	static std::list<CBreakpoint*>	BPoints;
 	static CBreakpoint*	lastTriggered;
+	/* CheckBreakpoint runs before every instruction and walked BPoints
+	 * whole: with hundreds of breakpoints (a coverage run's one-shot
+	 * ones) that is most of the emulator's time.  BPGeneration counts
+	 * BPoints' changes; on a new one the physical breakpoints' addresses
+	 * are gathered into BPPhysical, and an address not in it returns at
+	 * once -- unless some breakpoint is not physical (a memory one), when
+	 * the walk runs as before. */
+	static uint64_t		BPGeneration;
+	static uint64_t		BPCachedGeneration;
+	static std::unordered_set<PhysPt>	BPPhysical;
+	static bool			BPOnlyPhysical;
+	static void			Changed(void) { BPGeneration++; }
 #if C_HEAVY_DEBUG
 	friend bool DEBUG_HeavyIsBreakpoint(void);
 #endif
@@ -768,6 +781,10 @@ void CBreakpoint::Activate(bool _active)
 // Statics
 std::list<CBreakpoint*> CBreakpoint::BPoints;
 CBreakpoint* CBreakpoint::lastTriggered = nullptr;
+uint64_t CBreakpoint::BPGeneration = 1;
+uint64_t CBreakpoint::BPCachedGeneration = 0;
+std::unordered_set<PhysPt> CBreakpoint::BPPhysical;
+bool CBreakpoint::BPOnlyPhysical = false;
 
 CBreakpoint* CBreakpoint::AddBreakpoint(uint16_t seg, uint32_t off, bool once)
 {
@@ -775,6 +792,7 @@ CBreakpoint* CBreakpoint::AddBreakpoint(uint16_t seg, uint32_t off, bool once)
 	bp->SetAddress		(seg,off);
 	bp->SetOnce			(once);
 	BPoints.push_front	(bp);
+	Changed();
 	return bp;
 }
 
@@ -784,6 +802,7 @@ CBreakpoint* CBreakpoint::AddIntBreakpoint(uint8_t intNum, uint16_t ah, uint16_t
 	bp->SetInt			(intNum,ah,al);
 	bp->SetOnce			(once);
 	BPoints.push_front	(bp);
+	Changed();
 	return bp;
 }
 
@@ -794,6 +813,7 @@ CBreakpoint* CBreakpoint::AddMemBreakpoint(uint16_t seg, uint32_t off)
 	bp->SetOnce			(false);
 	bp->SetType			(BKPNT_MEMORY);
 	BPoints.push_front	(bp);
+	Changed();
 	return bp;
 }
 
@@ -860,6 +880,20 @@ bool CBreakpoint::CheckBreakpoint(uint16_t seg, uint32_t off)
 	// Quick exit if there are no breakpoints
 	if (BPoints.empty()) return false;
 
+	if (BPCachedGeneration != BPGeneration) {
+		BPPhysical.clear();
+		BPOnlyPhysical = true;
+		for (CBreakpoint *bp : BPoints) {
+			if (bp->GetType() == BKPNT_PHYSICAL)
+				BPPhysical.insert(bp->GetLocation());
+			else if (bp->GetType() != BKPNT_INTERRUPT)
+				BPOnlyPhysical = false;
+		}
+		BPCachedGeneration = BPGeneration;
+	}
+	if (BPOnlyPhysical && BPPhysical.find(GetAddress(seg, off)) == BPPhysical.end())
+		return false;
+
 	// Search matching breakpoint
 	for (auto i = BPoints.begin(); i != BPoints.end(); ++i) {
 		CBreakpoint *bp = (*i);
@@ -871,6 +905,7 @@ bool CBreakpoint::CheckBreakpoint(uint16_t seg, uint32_t off)
 			if (bp->GetOnce()) {
 				// delete it, if it should only be used once
 				(BPoints.erase)(i);
+				Changed();
 				bp->Activate(false);
 				delete bp;
 			} else {
@@ -878,6 +913,7 @@ bool CBreakpoint::CheckBreakpoint(uint16_t seg, uint32_t off)
 				bp = FindPhysBreakpoint(seg, off, true);
 				if (bp) {
 					BPoints.remove(bp);
+					Changed();
 					bp->Activate(false);
 					delete bp;
 				}
@@ -940,6 +976,7 @@ bool CBreakpoint::CheckIntBreakpoint(PhysPt adr, uint8_t intNr, uint16_t ahValue
 				if (bp->GetOnce()) {
 					// delete it, if it should only be used once
 					(BPoints.erase)(i);
+					Changed();
 					bp->Activate(false);
 					delete bp;
 				}
@@ -959,6 +996,7 @@ void CBreakpoint::DeleteAll()
 		delete bp;
 	}
 	(BPoints.clear)();
+	Changed();
 	lastTriggered = nullptr;
 }
 
@@ -973,6 +1011,7 @@ bool CBreakpoint::DeleteByIndex(uint16_t index)
 		if (nr==index) {
 			bp = (*i);
 			(BPoints.erase)(i);
+			Changed();
 			bp->Activate(false);
 			delete bp;
 			return true;
@@ -1033,6 +1072,7 @@ bool CBreakpoint::DeleteBreakpoint(uint16_t seg, uint32_t off)
 #else
     if(bp) {
         BPoints.remove(bp);
+        Changed();
         delete bp;
         return true;
     }
@@ -1046,6 +1086,7 @@ bool CBreakpoint::DeleteMemBreakpoint(uint32_t off)
 		CBreakpoint* bp = (*i);
 		if (bp->GetType() == BKPNT_MEMORY_LINEAR && bp->GetOffset() == off) {
 			(BPoints.erase)(i);
+			Changed();
 			delete bp;
 			return true;
 		}
@@ -1062,6 +1103,7 @@ bool CBreakpoint::DeleteBreakpoint(CBreakpoint* breakpoint)
 		if (*it != breakpoint)
 			continue;
 		BPoints.erase(it);
+		Changed();
 		breakpoint->Activate(false);
 		if (lastTriggered == breakpoint)
 			lastTriggered = nullptr;
