@@ -9,6 +9,7 @@
 #include <chrono>
 #include <map>
 #include <sstream>
+#include <iterator>
 #include "SDL.h"
 #include "menu.h"
 #include "shell.h"
@@ -67,7 +68,7 @@ static const char *SAVESTATE_FORMAT = "2";
 #include <mutex>
 #include <condition_variable>
 
-enum class SaveStateRequest { NONE, SAVE, LOAD, SAVE_MEM, LOAD_MEM, DROP_MEM };
+enum class SaveStateRequest { NONE, SAVE, LOAD, SAVE_MEM, LOAD_MEM, DROP_MEM, WRITE_MEM, READ_MEM };
 static std::atomic<SaveStateRequest> pending_savestate_request{SaveStateRequest::NONE};
 static std::string pending_savestate_path;
 static std::string savestate_result_error;
@@ -384,18 +385,25 @@ void SAVESTATE_RequestLoad(const std::string& filepath) {
 
 // In-memory slot requests (called from QMP thread)
 static std::string pending_savestate_base;
+static std::string pending_savestate_file;
+static bool pending_savestate_check = true;
 static size_t savestate_result_bytes = 0;
 void SAVESTATE_RequestMem(const std::string& op, const std::string& name,
-                          const std::string& base) {
+                          const std::string& base, const std::string& file,
+                          bool check) {
     std::lock_guard<std::mutex> lock(savestate_mutex);
     pending_savestate_path = name;
     pending_savestate_base = base;
+    pending_savestate_file = file;
+    pending_savestate_check = check;
     savestate_result_error.clear();
     savestate_result_bytes = 0;
     savestate_request_complete.store(false);
-    pending_savestate_request.store(op == "save" ? SaveStateRequest::SAVE_MEM
-                                    : op == "load" ? SaveStateRequest::LOAD_MEM
-                                                   : SaveStateRequest::DROP_MEM);
+    pending_savestate_request.store(op == "save"    ? SaveStateRequest::SAVE_MEM
+                                    : op == "load"  ? SaveStateRequest::LOAD_MEM
+                                    : op == "write" ? SaveStateRequest::WRITE_MEM
+                                    : op == "read"  ? SaveStateRequest::READ_MEM
+                                                    : SaveStateRequest::DROP_MEM);
 }
 
 size_t SAVESTATE_LastBytes() {
@@ -461,10 +469,13 @@ bool SAVESTATE_CheckPendingRequest() {
      * function returns. */
     SaveStateDialogSuppressor no_dialogs;
 
-    std::string base;
+    std::string base, slot_file;
+    bool check = true;
     {
         std::lock_guard<std::mutex> lock(savestate_mutex);
         base = pending_savestate_base;
+        slot_file = pending_savestate_file;
+        check = pending_savestate_check;
     }
     size_t bytes = 0;
     std::string error;
@@ -477,6 +488,12 @@ bool SAVESTATE_CheckPendingRequest() {
             bytes = SaveState::instance().memBytes(filepath);
         } else if (req == SaveStateRequest::DROP_MEM) {
             SaveState::instance().dropMem(filepath);
+        } else if (req == SaveStateRequest::WRITE_MEM) {
+            SaveState::instance().writeMem(filepath, slot_file);
+            bytes = SaveState::instance().memBytes(filepath);
+        } else if (req == SaveStateRequest::READ_MEM) {
+            SaveState::instance().readMem(filepath, slot_file, base, check);
+            bytes = SaveState::instance().memBytes(filepath);
         } else if (req == SaveStateRequest::SAVE) {
             LOG_MSG("SAVESTATE: Saving to file: %s", filepath.c_str());
             SaveState::instance().save(0);  // Slot doesn't matter when use_save_file is true
@@ -638,6 +655,7 @@ struct MemSlot {
     std::string base;                          // empty: full
     std::map<std::string, std::string> comps;  // component -> bytes (or diff)
     size_t bytes = 0;
+    uint64_t fp = 0;  // fingerprint: the base's, then the stored bytes (FNV-1a)
 };
 std::map<std::string, MemSlot> mem_slots;
 const size_t MEM_PAGE = 4096;
@@ -667,6 +685,32 @@ std::string diff_encode(const std::string& base, const std::string& full) {
     return out;
 }
 
+const uint64_t FNV_OFFSET = 1469598103934665603ULL;
+
+uint64_t fnv(uint64_t h, const void* data, size_t n) {
+    const unsigned char* p = static_cast<const unsigned char*>(data);
+    for (size_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/* What identifies a slot's state across emulators: its base's fingerprint,
+ * then every stored component (name, size, bytes).  The same full state
+ * saved by two emulators fingerprints the same, and so do diffs of the same
+ * states against it. */
+uint64_t slot_fingerprint(const MemSlot& slot, uint64_t base_fp) {
+    uint64_t h = fnv(FNV_OFFSET, &base_fp, sizeof(base_fp));
+    for (const auto& c : slot.comps) {
+        h = fnv(h, c.first.data(), c.first.size());
+        uint64_t n = c.second.size();
+        h = fnv(h, &n, sizeof(n));
+        h = fnv(h, c.second.data(), c.second.size());
+    }
+    return h;
+}
+
 std::string diff_apply(const std::string& base, const std::string& diff) {
     std::string out(base);
     out.resize(get32(diff, 0));
@@ -678,21 +722,58 @@ std::string diff_apply(const std::string& base, const std::string& diff) {
     }
     return out;
 }
-}  // namespace
+typedef std::map<std::string, std::string> Comps;
 
-void SaveState::saveMem(const std::string& name, const std::string& base) {
-    if (name.empty()) throw Error("a memory slot needs a name");
-    const MemSlot* b = nullptr;
-    if (!base.empty()) {
-        auto it = mem_slots.find(base);
-        if (it == mem_slots.end()) throw Error("no memory slot '" + base + "' to diff against");
-        if (!it->second.base.empty()) throw Error("base '" + base + "' is itself a diff");
-        if (base == name) throw Error("a slot cannot be its own base");
-        b = &it->second;
+/* Slot ``name``'s components whole: a full slot's own (no copy), a diff's
+ * applied to its base's, down the chain (``holder`` keeps them). */
+const Comps& full_comps(const std::string& name, Comps& holder, int depth = 0) {
+    if (depth > 256) throw SaveState::Error("memory slot chain too deep at '" + name + "'");
+    auto it = mem_slots.find(name);
+    if (it == mem_slots.end()) throw SaveState::Error("no memory slot '" + name + "'");
+    const MemSlot& slot = it->second;
+    if (slot.base.empty()) return slot.comps;
+    Comps base_holder;
+    const Comps& base = full_comps(slot.base, base_holder, depth + 1);
+    holder.clear();
+    for (const auto& c : slot.comps) {
+        auto bc = base.find(c.first);
+        holder[c.first] = diff_apply(bc == base.end() ? std::string() : bc->second, c.second);
     }
+    return holder;
+}
+
+void refuse_if_base(const std::string& name) {
     for (const auto& s : mem_slots)
         if (s.second.base == name)
-            throw Error("slot '" + name + "' is the base of '" + s.first + "'");
+            throw SaveState::Error("slot '" + name + "' is the base of '" + s.first + "'");
+}
+
+void put64(std::string& out, uint64_t v) {
+    put32(out, uint32_t(v));
+    put32(out, uint32_t(v >> 32));
+}
+uint64_t get64(const std::string& in, size_t at) {
+    return uint64_t(get32(in, at)) | uint64_t(get32(in, at + 4)) << 32;
+}
+
+const char SLOT_MAGIC[9] = "DBXSLOT1";
+}  // namespace
+
+/* A slot is the machine whole, or with ``base`` (any slot, itself a diff or
+ * not: slots chain) only the 4 KiB pages that differ from the base's. */
+void SaveState::saveMem(const std::string& name, const std::string& base) {
+    if (name.empty()) throw Error("a memory slot needs a name");
+    const Comps* b = nullptr;
+    Comps holder;
+    uint64_t base_fp = 0;
+    if (!base.empty()) {
+        if (base == name) throw Error("a slot cannot be its own base");
+        if (mem_slots.find(base) == mem_slots.end())
+            throw Error("no memory slot '" + base + "' to diff against");
+        b = &full_comps(base, holder);
+        base_fp = mem_slots[base].fp;
+    }
+    refuse_if_base(name);
     MemSlot slot;
     slot.base = base;
     for (CompEntry::iterator i = components.begin(); i != components.end(); ++i) {
@@ -700,42 +781,146 @@ void SaveState::saveMem(const std::string& name, const std::string& base) {
         i->second.comp.getBytes(ss);
         std::string full = ss.str();
         if (b) {
-            auto bc = b->comps.find(i->first);
-            full = diff_encode(bc == b->comps.end() ? std::string() : bc->second, full);
+            auto bc = b->find(i->first);
+            full = diff_encode(bc == b->end() ? std::string() : bc->second, full);
         }
         slot.bytes += full.size();
         slot.comps[i->first] = std::move(full);
     }
+    slot.fp = slot_fingerprint(slot, base_fp);
     mem_slots[name] = std::move(slot);
 }
 
 void SaveState::loadMem(const std::string& name) const {
-    auto it = mem_slots.find(name);
-    if (it == mem_slots.end()) throw Error("no memory slot '" + name + "'");
-    const MemSlot& slot = it->second;
-    const MemSlot* b = nullptr;
-    if (!slot.base.empty()) {
-        auto bt = mem_slots.find(slot.base);
-        if (bt == mem_slots.end()) throw Error("the base of '" + name + "' is gone");
-        b = &bt->second;
-    }
+    Comps holder;
+    const Comps& comps = full_comps(name, holder);
     for (CompEntry::const_iterator i = components.begin(); i != components.end(); ++i) {
-        auto c = slot.comps.find(i->first);
-        if (c == slot.comps.end()) throw Error("slot '" + name + "' lacks " + i->first);
-        std::string full = c->second;
-        if (b) {
-            auto bc = b->comps.find(i->first);
-            full = diff_apply(bc == b->comps.end() ? std::string() : bc->second, c->second);
-        }
-        std::istringstream ss(full, std::ios::in | std::ios::binary);
+        auto c = comps.find(i->first);
+        if (c == comps.end()) throw Error("slot '" + name + "' lacks " + i->first);
+        std::istringstream ss(c->second, std::ios::in | std::ios::binary);
         i->second.comp.setBytes(ss);
     }
 }
 
+/* Slot ``name`` as a file: its stored bytes (a diff when it has a base),
+ * zlib-compressed, after the base's name and fingerprint -- another
+ * emulator holding the same base reads it back (readMem).  Format, little
+ * endian: "DBXSLOT1", u32 base name length, the name, u64 base fingerprint,
+ * u64 fingerprint, u64 raw size, u64 compressed size, then zlib of: u32
+ * components, each u32 name length, name, u64 size, bytes. */
+void SaveState::writeMem(const std::string& name, const std::string& file) const {
+    auto it = mem_slots.find(name);
+    if (it == mem_slots.end()) throw Error("no memory slot '" + name + "'");
+    const MemSlot& slot = it->second;
+    uint64_t base_fp = 0;
+    if (!slot.base.empty()) {
+        auto bt = mem_slots.find(slot.base);
+        if (bt == mem_slots.end()) throw Error("the base of '" + name + "' is gone");
+        base_fp = bt->second.fp;
+    }
+    std::string raw;
+    put32(raw, uint32_t(slot.comps.size()));
+    for (const auto& c : slot.comps) {
+        put32(raw, uint32_t(c.first.size()));
+        raw += c.first;
+        put64(raw, c.second.size());
+        raw += c.second;
+    }
+    uLongf packed_size = compressBound(uLong(raw.size()));
+    std::string packed(packed_size, '\0');
+    if (compress2(reinterpret_cast<Bytef*>(&packed[0]), &packed_size,
+                  reinterpret_cast<const Bytef*>(raw.data()), uLong(raw.size()), 1) != Z_OK)
+        throw Error("compressing slot '" + name + "' failed");
+    packed.resize(packed_size);
+    std::string head(SLOT_MAGIC, 8);
+    put32(head, uint32_t(slot.base.size()));
+    head += slot.base;
+    put64(head, base_fp);
+    put64(head, slot.fp);
+    put64(head, raw.size());
+    put64(head, packed.size());
+    std::string tmp = file + ".part";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) throw Error("cannot write " + tmp);
+        out.write(head.data(), std::streamsize(head.size()));
+        out.write(packed.data(), std::streamsize(packed.size()));
+        if (!out) throw Error("writing " + tmp + " failed");
+    }
+    if (std::rename(tmp.c_str(), file.c_str()) != 0) throw Error("cannot rename " + tmp);
+}
+
+/* A slot file (writeMem) as slot ``name``.  Its base is the file's (or
+ * ``base``, when given), which must be here and -- with ``check`` --
+ * fingerprint as the file's did: a diff applied to another base would be
+ * another machine.  Without it the caller vouches for the base (two
+ * emulators at the same guest state differ in host clocks and paths). */
+void SaveState::readMem(const std::string& name, const std::string& file, const std::string& base,
+                        bool check) {
+    if (name.empty()) throw Error("a memory slot needs a name");
+    std::ifstream in(file, std::ios::binary);
+    if (!in) throw Error("cannot read " + file);
+    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (data.size() < 12 || data.compare(0, 8, SLOT_MAGIC, 8) != 0)
+        throw Error(file + " is not a memory slot file");
+    size_t at = 8;
+    uint32_t base_len = get32(data, at);
+    at += 4;
+    if (at + base_len + 32 > data.size()) throw Error(file + " is truncated");
+    std::string file_base = data.substr(at, base_len);
+    at += base_len;
+    uint64_t base_fp = get64(data, at), fp = get64(data, at + 8);
+    uint64_t raw_size = get64(data, at + 16), packed_size = get64(data, at + 24);
+    at += 32;
+    if (at + packed_size != data.size()) throw Error(file + " is truncated");
+    MemSlot slot;
+    slot.base = base.empty() ? file_base : base;
+    uint64_t have_fp = 0;
+    if (!slot.base.empty()) {
+        auto bt = mem_slots.find(slot.base);
+        if (bt == mem_slots.end()) throw Error("no memory slot '" + slot.base + "' (the base of " + file + ")");
+        have_fp = bt->second.fp;
+        if (check && have_fp != base_fp)
+            throw Error("slot '" + slot.base + "' is not the state " + file + " was saved against");
+    } else if (base_len != 0) {
+        throw Error(file + " needs its base '" + file_base + "'");
+    }
+    if (slot.base == name) throw Error("a slot cannot be its own base");
+    refuse_if_base(name);
+    std::string raw(size_t(raw_size), '\0');
+    uLongf raw_len = uLongf(raw_size);
+    if (uncompress(reinterpret_cast<Bytef*>(&raw[0]), &raw_len,
+                   reinterpret_cast<const Bytef*>(data.data() + at), uLong(packed_size)) != Z_OK
+        || raw_len != raw_size)
+        throw Error(file + ": its data does not decompress");
+    size_t p = 0;
+    if (raw.size() < 4) throw Error(file + ": no components");
+    uint32_t count = get32(raw, p);
+    p += 4;
+    for (uint32_t k = 0; k < count; k++) {
+        if (p + 4 > raw.size()) throw Error(file + ": a component is truncated");
+        uint32_t nlen = get32(raw, p);
+        p += 4;
+        if (p + nlen + 8 > raw.size()) throw Error(file + ": a component is truncated");
+        std::string cname = raw.substr(p, nlen);
+        p += nlen;
+        uint64_t size = get64(raw, p);
+        p += 8;
+        if (p + size > raw.size()) throw Error(file + ": a component is truncated");
+        slot.bytes += size_t(size);
+        slot.comps[cname] = raw.substr(p, size_t(size));
+        p += size_t(size);
+    }
+    // the data as written (against the file's base fingerprint), then the
+    // slot's own here (against this base's)
+    if (slot_fingerprint(slot, base_fp) != fp)
+        throw Error(file + ": its fingerprint does not match its data");
+    slot.fp = slot_fingerprint(slot, have_fp);
+    mem_slots[name] = std::move(slot);
+}
+
 void SaveState::dropMem(const std::string& name) {
-    for (const auto& s : mem_slots)
-        if (s.second.base == name)
-            throw Error("slot '" + name + "' is the base of '" + s.first + "'");
+    refuse_if_base(name);
     mem_slots.erase(name);
 }
 

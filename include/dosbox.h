@@ -381,6 +381,9 @@ public:
     void saveMem(const std::string& name, const std::string& base); //throw (Error)
     void loadMem(const std::string& name) const;                    //throw (Error)
     void dropMem(const std::string& name);                          //throw (Error)
+    void writeMem(const std::string& name, const std::string& file) const;  //throw (Error)
+    void readMem(const std::string& name, const std::string& file,
+                 const std::string& base, bool check = true);       //throw (Error)
     size_t memBytes(const std::string& name) const;
     bool isEmpty(size_t slot) const;
     void removeState(size_t slot) const;
@@ -512,10 +515,13 @@ void readString(std::istream& stream, std::string& data)
 // Async save/load state API for QMP
 void SAVESTATE_RequestSave(const std::string& filepath);
 void SAVESTATE_RequestLoad(const std::string& filepath);
-/* In-memory slots: op is "save", "load" or "drop"; base only for "save".
- * After completion, SAVESTATE_LastBytes() is the slot's stored size. */
+/* In-memory slots: op is "save", "load", "drop", "write" (the slot to
+ * ``file``) or "read" (``file`` as the slot); base for "save" and "read"
+ * (empty: the file's own).  After completion, SAVESTATE_LastBytes() is the
+ * slot's stored size. */
 void SAVESTATE_RequestMem(const std::string& op, const std::string& name,
-                          const std::string& base);
+                          const std::string& base, const std::string& file,
+                          bool check);
 size_t SAVESTATE_LastBytes();
 bool SAVESTATE_IsPending();
 bool SAVESTATE_IsComplete(std::string& error_out);

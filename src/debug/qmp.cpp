@@ -245,12 +245,22 @@ static std::string json_unescape(const std::string& in, size_t start,
     return "";  // unterminated string
 }
 
-std::string QMPServer::extract_string(const std::string& json, const std::string& key) {
-    std::string search = "\"" + key + "\"";
-    size_t pos = json.find(search);
-    if (pos == std::string::npos) return "";
+/* Where key ``key``'s colon is in ``json``: the first "key" followed (after
+ * whitespace) by ':' -- a string value equal to the key is skipped. */
+static size_t find_json_key(const std::string& json, const std::string& key) {
+    const std::string search = "\"" + key + "\"";
+    for (size_t pos = json.find(search); pos != std::string::npos;
+         pos = json.find(search, pos + 1)) {
+        size_t after = json.find_first_not_of(" \t\n\r", pos + search.size());
+        if (after != std::string::npos && json[after] == ':') return after;
+    }
+    return std::string::npos;
+}
 
-    pos = json.find(":", pos);
+std::string QMPServer::extract_string(const std::string& json, const std::string& key) {
+    // the key's colon: a value equal to the key (a slot named "base")
+    // is not the key
+    size_t pos = find_json_key(json, key);
     if (pos == std::string::npos) return "";
 
     // Skip whitespace
@@ -268,11 +278,9 @@ std::string QMPServer::extract_string(const std::string& json, const std::string
 }
 
 int QMPServer::extract_int(const std::string& json, const std::string& key, int default_val) {
-    std::string search = "\"" + key + "\"";
-    size_t pos = json.find(search);
-    if (pos == std::string::npos) return default_val;
-
-    pos = json.find(":", pos);
+    // the key's colon: a value equal to the key (a slot named "base")
+    // is not the key
+    size_t pos = find_json_key(json, key);
     if (pos == std::string::npos) return default_val;
 
     pos = json.find_first_not_of(" \t\n\r", pos + 1);
@@ -286,11 +294,9 @@ int QMPServer::extract_int(const std::string& json, const std::string& key, int 
 }
 
 bool QMPServer::extract_bool(const std::string& json, const std::string& key, bool default_val) {
-    std::string search = "\"" + key + "\"";
-    size_t pos = json.find(search);
-    if (pos == std::string::npos) return default_val;
-
-    pos = json.find(":", pos);
+    // the key's colon: a value equal to the key (a slot named "base")
+    // is not the key
+    size_t pos = find_json_key(json, key);
     if (pos == std::string::npos) return default_val;
 
     pos = json.find_first_not_of(" \t\n\r", pos + 1);
@@ -559,6 +565,10 @@ const std::vector<QMPServer::CommandTableEntry>& QMPServer::command_table() {
          [](QMPServer& s, const std::string& c) { s.handle_statemem("load", c); }},
         {"dropstate-mem",
          [](QMPServer& s, const std::string& c) { s.handle_statemem("drop", c); }},
+        {"writestate-mem",
+         [](QMPServer& s, const std::string& c) { s.handle_statemem("write", c); }},
+        {"readstate-mem",
+         [](QMPServer& s, const std::string& c) { s.handle_statemem("read", c); }},
         {"stop",
          [](QMPServer& s, const std::string&) { s.handle_stop(); }},
         {"cont",
@@ -1185,9 +1195,11 @@ void QMPServer::handle_savestate(const std::string& cmd) {
     }
 }
 
-/* In-memory state slots (SaveState::saveMem/loadMem/dropMem): "name", and
- * for savestate-mem an optional "base" (a full slot) to store a diff
- * against.  Like memdump, these need the CPU stopped; like savestate, the
+/* In-memory state slots (SaveState::saveMem/loadMem/dropMem/writeMem/
+ * readMem): "name"; for savestate-mem an optional "base" (any slot: they
+ * chain) to store a diff against; for writestate-mem/readstate-mem a
+ * "file" (readstate-mem's "base" overrides the file's own, and "check":
+ * false skips comparing the base's fingerprint with the file's).  Like memdump, these need the CPU stopped; like savestate, the
  * work is done by the emulation thread. */
 void QMPServer::handle_statemem(const std::string& op, const std::string& cmd) {
     std::string args_str = extract_string(cmd, "arguments");
@@ -1212,8 +1224,21 @@ void QMPServer::handle_statemem(const std::string& op, const std::string& cmd) {
         send_error("GenericError", "Missing required 'name' argument");
         return;
     }
-    std::string base = op == "save" ? extract_string(args_str, "base") : std::string();
-    SAVESTATE_RequestMem(op, name, base);
+    std::string base =
+        op == "save" || op == "read" ? extract_string(args_str, "base") : std::string();
+    std::string file =
+        op == "write" || op == "read" ? extract_string(args_str, "file") : std::string();
+    if ((op == "write" || op == "read") && file.empty()) {
+        send_error("GenericError", "Missing required 'file' argument");
+        return;
+    }
+    // readstate-mem "check": false -- the base is trusted to be the same
+    // guest state; two emulators' are never byte-identical (host clocks in
+    // Mixer/Render/Vga, the overlay path in Dos), so a client that knows
+    // its base by other means (the same start and input) skips the
+    // fingerprint comparison
+    bool check = op != "read" || extract_bool(args_str, "check", true);
+    SAVESTATE_RequestMem(op, name, base, file, check);
     std::string error;
     if (!SAVESTATE_WaitForCompletion(error, 30000)) {
         send_error("GenericError", "State slot operation timed out");
