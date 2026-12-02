@@ -128,6 +128,9 @@ private:
     void handle_loadstate(const std::string& cmd);
     // savestate-mem / loadstate-mem / dropstate-mem: in-memory slots
     void handle_statemem(const std::string& op, const std::string& cmd);
+    // poll-feed / poll-feed-status: a run of polls' input written in the emulator
+    void handle_poll_feed(const std::string& cmd);
+    void handle_poll_feed_status();
     void handle_stop();
     void handle_cont();
     void handle_system_reset(const std::string& cmd);

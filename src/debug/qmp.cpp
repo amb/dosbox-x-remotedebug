@@ -569,6 +569,10 @@ const std::vector<QMPServer::CommandTableEntry>& QMPServer::command_table() {
          [](QMPServer& s, const std::string& c) { s.handle_statemem("write", c); }},
         {"readstate-mem",
          [](QMPServer& s, const std::string& c) { s.handle_statemem("read", c); }},
+        {"poll-feed",
+         [](QMPServer& s, const std::string& c) { s.handle_poll_feed(c); }},
+        {"poll-feed-status",
+         [](QMPServer& s, const std::string&) { s.handle_poll_feed_status(); }},
         {"stop",
          [](QMPServer& s, const std::string&) { s.handle_stop(); }},
         {"cont",
@@ -1251,6 +1255,93 @@ void QMPServer::handle_statemem(const std::string& op, const std::string& cmd) {
     std::ostringstream response;
     response << "{\"return\": {\"name\": \"" << json_escape(name) << "\", \"bytes\": "
              << SAVESTATE_LastBytes() << "}}\r\n";
+    send_response(response.str());
+}
+
+/* poll-feed: "address" (linear) of the program's input poll -- a
+ * breakpoint the client set -- "regs" (GDB register numbers, space
+ * separated), "values" (hex, len(regs) a poll, space separated: the polls
+ * after the one the CPU is stopped at) and "watches" ("ADDR:SIZE" linear hex,
+ * 1..4 bytes, space separated).  At each hit of the breakpoint the next
+ * poll's registers are written and the run goes on; it breaks there when
+ * they are used up or a watch's value has changed (poll-feed-status says
+ * which).  The CPU must be stopped. */
+void QMPServer::handle_poll_feed(const std::string& cmd) {
+    std::string args_str;
+    size_t args_pos = cmd.find("\"arguments\"");
+    if (args_pos != std::string::npos) {
+        size_t brace = cmd.find("{", args_pos);
+        if (brace != std::string::npos) {
+            int depth = 1;
+            size_t end = brace + 1;
+            while (end < cmd.size() && depth > 0) {
+                if (cmd[end] == '{') depth++;
+                else if (cmd[end] == '}') depth--;
+                end++;
+            }
+            args_str = cmd.substr(brace, end - brace);
+        }
+    }
+    int address = extract_int(args_str, "address", -1);
+    if (address < 0) {
+        send_error("GenericError", "Missing required 'address' argument");
+        return;
+    }
+    std::vector<int> regs;
+    {
+        std::istringstream in(extract_string(args_str, "regs"));
+        int r;
+        while (in >> r) regs.push_back(r);
+    }
+    std::vector<uint32_t> values;
+    {
+        std::istringstream in(extract_string(args_str, "values"));
+        std::string word;
+        while (in >> word) values.push_back((uint32_t)std::stoul(word, nullptr, 16));
+    }
+    std::vector<std::pair<uint32_t, uint8_t>> watches;
+    {
+        std::istringstream in(extract_string(args_str, "watches"));
+        std::string word;
+        while (in >> word) {
+            size_t colon = word.find(':');
+            if (colon == std::string::npos) {
+                send_error("GenericError", "a watch is ADDR:SIZE (hex)");
+                return;
+            }
+            watches.push_back({(uint32_t)std::stoul(word.substr(0, colon), nullptr, 16),
+                               (uint8_t)std::stoul(word.substr(colon + 1), nullptr, 16)});
+        }
+    }
+    std::string error;
+    if (!DEBUG_PollFeedSet((uint32_t)address, regs, values, watches, error)) {
+        send_error("GenericError", error);
+        return;
+    }
+    std::ostringstream response;
+    response << "{\"return\": {\"polls\": " << (regs.empty() ? 0 : values.size() / regs.size())
+             << ", \"watches\": " << watches.size() << "}}\r\n";
+    send_response(response.str());
+}
+
+/* poll-feed-status: how far the last poll feed went -- "fed" polls of
+ * "polls", and when a watch ended it, "fired" (its index), its "address" and
+ * the "old"/"new" values; "active" while it is still feeding.  Asking ends
+ * a feed that is not active (the next poll-feed starts afresh). */
+void QMPServer::handle_poll_feed_status() {
+    size_t fed = 0, polls = 0;
+    int fired = -1;
+    uint32_t address = 0, old_value = 0, new_value = 0;
+    bool active = false;
+    DEBUG_PollFeedStatus(fed, polls, fired, address, old_value, new_value, active);
+    if (!active) DEBUG_PollFeedClear();
+    std::ostringstream response;
+    response << "{\"return\": {\"fed\": " << fed << ", \"polls\": " << polls
+             << ", \"active\": " << (active ? "true" : "false");
+    if (fired >= 0)
+        response << ", \"fired\": " << fired << ", \"address\": " << address
+                 << ", \"old\": " << old_value << ", \"new\": " << new_value;
+    response << "}}\r\n";
     send_response(response.str());
 }
 

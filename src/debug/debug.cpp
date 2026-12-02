@@ -19,6 +19,7 @@
 
 #include "dosbox.h"
 #if C_DEBUG
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
@@ -725,6 +726,11 @@ private:
 	static uint64_t		BPGeneration;
 	static uint64_t		BPCachedGeneration;
 	static std::unordered_set<PhysPt>	BPPhysical;
+	/* BPPhysical's addresses by their low 16 bits, a bit each (8 KB): an
+	 * instruction whose bit is clear is no breakpoint, without computing
+	 * its full address or hashing it -- the set lookup alone was ~40% of
+	 * a heavy-debug run's time with a few breakpoints armed */
+	static uint64_t		BPFilter[1024];
 	static bool			BPOnlyPhysical;
 	static void			Changed(void) { BPGeneration++; }
 #if C_HEAVY_DEBUG
@@ -784,6 +790,7 @@ CBreakpoint* CBreakpoint::lastTriggered = nullptr;
 uint64_t CBreakpoint::BPGeneration = 1;
 uint64_t CBreakpoint::BPCachedGeneration = 0;
 std::unordered_set<PhysPt> CBreakpoint::BPPhysical;
+uint64_t CBreakpoint::BPFilter[1024];
 bool CBreakpoint::BPOnlyPhysical = false;
 
 CBreakpoint* CBreakpoint::AddBreakpoint(uint16_t seg, uint32_t off, bool once)
@@ -874,6 +881,114 @@ int CBreakpoint::DeactivateBreakpointsAt(PhysPt adr)
 	return n;
 }
 
+/* Poll feed (QMP poll-feed): a client that stops the program at its input
+ * poll -- a breakpoint -- every frame to write the poll's registers hands a
+ * run of polls' registers over at once.  At each hit of that breakpoint the
+ * next poll's registers are written here and the run goes on, with no stop
+ * and no debugger round trip.  The run breaks there as usual when the input
+ * is used up, or -- before writing a poll's input -- when a watched memory
+ * byte range no longer holds what it held when the feed was set (the client
+ * looks, and decides).  The CPU is stopped while a client sets it or reads
+ * its status. */
+namespace {
+struct PollWatch { uint32_t address; uint8_t size; uint32_t value; };
+struct PollFeed {
+    std::atomic<bool> active{false};
+    uint32_t address = 0;
+    std::vector<int> regs;
+    std::vector<uint32_t> values;  // regs.size() per poll
+    size_t polls = 0, next = 0;
+    std::vector<PollWatch> watches;
+    int fired = -1;  // the watch that ended it, or -1
+    uint32_t fired_old = 0, fired_new = 0;
+};
+PollFeed poll_feed;
+
+uint32_t poll_watch_value(uint32_t address, uint8_t size) {
+    uint32_t v = 0;
+    for (uint8_t i = 0; i < size; i++) {
+        uint8_t b = 0;
+        mem_readb_checked((PhysPt)(address + i), &b);
+        v |= (uint32_t)b << (8 * i);
+    }
+    return v;
+}
+
+/* At a hit of the feed's breakpoint: true when the poll was fed (the run
+ * goes on), false when it is to break there (used up, or a watch). */
+bool poll_feed_consume() {
+    PollFeed& f = poll_feed;
+    for (size_t i = 0; i < f.watches.size(); i++) {
+        const PollWatch& w = f.watches[i];
+        uint32_t now = poll_watch_value(w.address, w.size);
+        if (now != w.value) {
+            f.fired = (int)i;
+            f.fired_old = w.value;
+            f.fired_new = now;
+            f.active = false;
+            return false;
+        }
+    }
+    if (f.next >= f.polls) {
+        f.active = false;
+        return false;
+    }
+    const size_t n = f.regs.size();
+    for (size_t r = 0; r < n; r++)
+        DEBUG_SetRegister(f.regs[r], f.values[f.next * n + r]);
+    f.next++;
+    return true;
+}
+}  // namespace
+
+bool DEBUG_PollFeedSet(uint32_t address, const std::vector<int>& regs,
+                       const std::vector<uint32_t>& values,
+                       const std::vector<std::pair<uint32_t, uint8_t>>& watches,
+                       std::string& error) {
+    PollFeed& f = poll_feed;
+    f.active = false;
+    if (regs.empty() || values.size() % regs.size() != 0) {
+        error = "values must be a whole number of polls (len(regs) each)";
+        return false;
+    }
+    for (const auto& w : watches) {
+        if (w.second < 1 || w.second > 4) {
+            error = "a watch's size is 1..4 bytes";
+            return false;
+        }
+    }
+    f.address = address;
+    f.regs = regs;
+    f.values = values;
+    f.polls = values.size() / regs.size();
+    f.next = 0;
+    f.fired = -1;
+    f.fired_old = f.fired_new = 0;
+    f.watches.clear();
+    for (const auto& w : watches)
+        f.watches.push_back({w.first, w.second, poll_watch_value(w.first, w.second)});
+    f.active = f.polls > 0 || !f.watches.empty();
+    return true;
+}
+
+void DEBUG_PollFeedStatus(size_t& fed, size_t& polls, int& fired, uint32_t& fired_address,
+                          uint32_t& fired_old, uint32_t& fired_new, bool& active) {
+    const PollFeed& f = poll_feed;
+    fed = f.next;
+    polls = f.polls;
+    fired = f.fired;
+    fired_address = f.fired >= 0 ? f.watches[(size_t)f.fired].address : 0;
+    fired_old = f.fired_old;
+    fired_new = f.fired_new;
+    active = f.active;
+}
+
+void DEBUG_PollFeedClear() {
+    poll_feed.active = false;
+    poll_feed.polls = poll_feed.next = 0;
+    poll_feed.fired = -1;
+}
+
 bool CBreakpoint::CheckBreakpoint(uint16_t seg, uint32_t off)
 // Checks if breakpoint is valid and should stop execution
 {
@@ -882,17 +997,32 @@ bool CBreakpoint::CheckBreakpoint(uint16_t seg, uint32_t off)
 
 	if (BPCachedGeneration != BPGeneration) {
 		BPPhysical.clear();
+		memset(BPFilter, 0, sizeof(BPFilter));
 		BPOnlyPhysical = true;
 		for (CBreakpoint *bp : BPoints) {
-			if (bp->GetType() == BKPNT_PHYSICAL)
-				BPPhysical.insert(bp->GetLocation());
+			if (bp->GetType() == BKPNT_PHYSICAL) {
+				const PhysPt a = (PhysPt)bp->GetLocation();
+				BPPhysical.insert(a);
+				BPFilter[(a >> 6) & 1023] |= (uint64_t)1 << (a & 63);
+			}
 			else if (bp->GetType() != BKPNT_INTERRUPT)
 				BPOnlyPhysical = false;
 		}
 		BPCachedGeneration = BPGeneration;
 	}
-	if (BPOnlyPhysical && BPPhysical.find(GetAddress(seg, off)) == BPPhysical.end())
-		return false;
+	if (BPOnlyPhysical) {
+		if (seg == SegValue(cs)) {
+			// GetAddress's CS case: SegPhys(cs) + the offset, cut to 16 bits
+			// in a 16-bit segment -- either way, its low bits are one of these
+			const uint32_t base = (uint32_t)SegPhys(cs);
+			const uint32_t a = base + off, b = base + (off & 0xFFFFu);
+			if (!((BPFilter[(a >> 6) & 1023] >> (a & 63)) & 1) &&
+			    !((BPFilter[(b >> 6) & 1023] >> (b & 63)) & 1))
+				return false;
+		}
+		if (BPPhysical.find(GetAddress(seg, off)) == BPPhysical.end())
+			return false;
+	}
 
 	// Search matching breakpoint
 	for (auto i = BPoints.begin(); i != BPoints.end(); ++i) {
@@ -900,6 +1030,10 @@ bool CBreakpoint::CheckBreakpoint(uint16_t seg, uint32_t off)
 
 		if ((bp->GetType() == BKPNT_PHYSICAL) && bp->IsActive() &&
 		    (bp->GetLocation() == GetAddress(seg, off))) {
+			// the poll feed's breakpoint: fed and passed over, or a stop
+			if (poll_feed.active && bp->GetLocation() == poll_feed.address &&
+			    poll_feed_consume())
+				return false;
 			// Found
 			lastTriggered = bp;
 			if (bp->GetOnce()) {

@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 void DEBUG_SetupConsole(void);
@@ -51,6 +52,15 @@ bool DEBUG_RemoveBreakpoint(uint32_t address);
 bool DEBUG_SetMemBreakpoint(uint32_t address);
 bool DEBUG_RemoveMemBreakpoint(uint32_t address);
 bool DEBUG_SaveMemoryBin(const char* filepath, uint32_t address, uint32_t size);
+/* QMP poll-feed (debug.cpp): registers written at each hit of the poll's
+ * breakpoint, watches that end the run early. */
+bool DEBUG_PollFeedSet(uint32_t address, const std::vector<int>& regs,
+                       const std::vector<uint32_t>& values,
+                       const std::vector<std::pair<uint32_t, uint8_t>>& watches,
+                       std::string& error);
+void DEBUG_PollFeedStatus(size_t& fed, size_t& polls, int& fired, uint32_t& fired_address,
+                          uint32_t& fired_old, uint32_t& fired_new, bool& active);
+void DEBUG_PollFeedClear();
 void DEBUG_ReadMemory(uint32_t address, uint32_t size, uint8_t* out);
 #if C_REMOTEDEBUG
 void DEBUG_StartGDBServer(int port, const char* address);
