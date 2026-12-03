@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <fstream>
 #include <sstream>
+#include <map>
 #include "qmp.h"
 #include "logging.h"
 #include "debug.h"
@@ -901,6 +902,54 @@ void QMPServer::handle_memdump(const std::string& cmd) {
     }
 
     std::ostringstream response;
+    std::string since = extract_string(args_str, "since");
+    if (use_temp && !since.empty()) {
+        /* "since": KEY -- only what changed since the bytes last sent under
+         * KEY: the 64-byte chunks that differ, as their offsets and their
+         * bytes run together (base64).  The first read under a key, a
+         * different address or size, or "reset": true sends everything
+         * ("data"), as without "since".  A Cannon Fodder search worker read
+         * 80 KB of base64 JSON ~17k times; a poll changes a few KB. */
+        struct Copy { uint32_t address; std::vector<uint8_t> bytes; };
+        static std::map<std::string, Copy> copies;
+        std::vector<uint8_t> now((size_t)size);
+        DEBUG_ReadMemory((uint32_t)address, (uint32_t)size, now.data());
+        auto it = copies.find(since);
+        const bool full = it == copies.end() || extract_bool(args_str, "reset", false) ||
+                          it->second.address != (uint32_t)address ||
+                          it->second.bytes.size() != now.size();
+        std::string reply;
+        if (full) {
+            const std::string b64 = base64_encode(now);
+            reply.reserve(b64.size() + 64);
+            reply += "{\"return\": {\"data\": \"";
+            reply += b64;
+        } else {
+            const size_t CHUNK = 64;
+            std::vector<uint8_t> changed;
+            std::string at;
+            const std::vector<uint8_t>& old = it->second.bytes;
+            for (size_t o = 0; o < now.size(); o += CHUNK) {
+                const size_t n = std::min(CHUNK, now.size() - o);
+                if (memcmp(&now[o], &old[o], n) == 0) continue;
+                if (!at.empty()) at += ",";
+                at += std::to_string(o);
+                changed.insert(changed.end(), now.begin() + (long)o, now.begin() + (long)(o + n));
+            }
+            const std::string b64 = base64_encode(changed);
+            reply.reserve(b64.size() + at.size() + 64);
+            reply += "{\"return\": {\"at\": [";
+            reply += at;
+            reply += "], \"chunk\": 64, \"changes\": \"";
+            reply += b64;
+        }
+        reply += "\", \"size\": ";
+        reply += std::to_string(size);
+        reply += "}}\r\n";
+        copies[since] = Copy{(uint32_t)address, std::move(now)};
+        send_response(reply);
+        return;
+    }
     if (use_temp) {
         // Read straight into a buffer and return it as base64: a client
         // polling memory every frame wrote and deleted a temp file each
