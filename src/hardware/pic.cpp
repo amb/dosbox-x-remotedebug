@@ -238,6 +238,14 @@ static struct {
     PICEntry * next_entry;
 } pic_queue;
 
+/* Bumped by every state load (SerializePic::setBytes).  A load can run from
+ * inside an event handler -- QMP `stop` pauses through a PIC event
+ * (PauseDOSBoxLoop), and the pause loop services loadstate -- and then the
+ * queue PIC_RunQueue took the entry from is gone: putting that entry on the
+ * loaded free list links it twice, and the next PIC_AddEvent walks a cycle
+ * forever (rekit play --load-pack hung at the DOS prompt). */
+static uint32_t pic_queue_generation = 0;
+
 static void write_command(Bitu port,Bitu val,Bitu iolen) {
     (void)iolen;//UNUSED
     PIC_Controller * pic=&pics[(port==0x20/*IBM*/ || port==0x00/*PC-98*/) ? 0 : 1];
@@ -766,10 +774,18 @@ bool PIC_RunQueue(void) {
             pic_queue.next_entry=entry->next;
             srv_lag = entry->index;
 
+            const uint32_t generation = pic_queue_generation;
             if (entry->pic_event != NULL)
                 (entry->pic_event)(entry->value); // call the event handler
             else
                 LOG(LOG_MISC,LOG_WARN)("PIC: Event in queue with NULL handler"); // This can happen after save state / load state
+
+            if (generation != pic_queue_generation) {
+                /* a state load replaced the queue while the handler ran: the
+                 * entry is the loaded state's now, and so is the time */
+                index_nd = PIC_TickIndexND();
+                break;
+            }
 
             /* Put the entry in the free list */
             entry->next=pic_queue.free_entry;
@@ -1377,6 +1393,7 @@ private:
 
 
         SerializeGlobalPOD::setBytes(stream);
+        pic_queue_generation++;
 
 
 				// - data
