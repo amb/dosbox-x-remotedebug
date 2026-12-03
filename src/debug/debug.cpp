@@ -17,6 +17,7 @@
  */
 
 
+#include <chrono>
 #include "dosbox.h"
 #if C_DEBUG
 #include <atomic>
@@ -195,6 +196,7 @@ static void LogBIOSMem(void);
 static GDBServer* gdbServer = nullptr;
 static bool gdb_break_on_exec = false;  // Flag for GDB-aware program execution
 static bool gdb_cpu_paused = false;     // CPU paused waiting for GDB command
+static const int GDB_RUNNING_POLL_US = 200;  // DEBUG_CheckGDBStep, running
 /* Set when a breakpoint is disarmed so the instruction under it can execute
  * (the stub has no internal step-over); everything is re-armed once PC moves. */
 static bool gdb_reactivate_pending = false;
@@ -7069,6 +7071,20 @@ uint32_t DEBUG_GetRegister(int reg) {
     }
 
     DEBUG_GDB_ReactivateStaleBreakpoints();
+
+    /* While the guest runs, the socket is read at most every
+     * GDB_RUNNING_POLL_US of host time: a read() on every pass of
+     * Normal_Loop was 45..65% of a fast-forward emulator's main thread
+     * (Cannon Fodder autoplay, sampled), the CPU core ~15%.  Breakpoint
+     * stops come from the core, not from here, so they are not delayed;
+     * only an asynchronous interrupt (^C) may wait that long, and its
+     * moment is host-dependent anyway.  Halted, every pass reads. */
+    if (!gdb_cpu_paused) {
+        static std::chrono::steady_clock::time_point next_poll;
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_poll) return false;
+        next_poll = now + std::chrono::microseconds(GDB_RUNNING_POLL_US);
+    }
 
     // Poll for incoming GDB commands (non-blocking)
     GDBAction action = gdbServer->poll();

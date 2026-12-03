@@ -42,34 +42,27 @@ static QMPServer* qmpServer = nullptr;
 static const char base64_chars[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-// Simple base64 encoder for binary data
+// base64 for binary data, written in place: per-character push_back of a
+// 64 KB memdump was most of the QMP thread's time while Python waited on it
 static std::string base64_encode(const std::vector<uint8_t>& data) {
-    std::string result;
-    result.reserve(((data.size() + 2) / 3) * 4);
-
+    const size_t n = data.size();
+    std::string result(((n + 2) / 3) * 4, '=');
+    char* out = &result[0];
+    const uint8_t* in = data.data();
     size_t i = 0;
-    while (i < data.size()) {
-        uint32_t octet_a = i < data.size() ? data[i++] : 0;
-        uint32_t octet_b = i < data.size() ? data[i++] : 0;
-        uint32_t octet_c = i < data.size() ? data[i++] : 0;
-
-        uint32_t triple = (octet_a << 16) + (octet_b << 8) + octet_c;
-
-        result.push_back(base64_chars[(triple >> 18) & 0x3F]);
-        result.push_back(base64_chars[(triple >> 12) & 0x3F]);
-        result.push_back(base64_chars[(triple >> 6) & 0x3F]);
-        result.push_back(base64_chars[triple & 0x3F]);
+    for (; i + 3 <= n; i += 3) {
+        const uint32_t triple = (uint32_t)in[i] << 16 | (uint32_t)in[i + 1] << 8 | in[i + 2];
+        *out++ = base64_chars[(triple >> 18) & 0x3F];
+        *out++ = base64_chars[(triple >> 12) & 0x3F];
+        *out++ = base64_chars[(triple >> 6) & 0x3F];
+        *out++ = base64_chars[triple & 0x3F];
     }
-
-    // Add padding
-    size_t mod = data.size() % 3;
-    if (mod == 1) {
-        result[result.size() - 2] = '=';
-        result[result.size() - 1] = '=';
-    } else if (mod == 2) {
-        result[result.size() - 1] = '=';
+    if (i < n) {  // one or two bytes left; the rest stays '='
+        const uint32_t triple = (uint32_t)in[i] << 16 | (i + 1 < n ? (uint32_t)in[i + 1] << 8 : 0u);
+        *out++ = base64_chars[(triple >> 18) & 0x3F];
+        *out++ = base64_chars[(triple >> 12) & 0x3F];
+        if (i + 1 < n) *out++ = base64_chars[(triple >> 6) & 0x3F];
     }
-
     return result;
 }
 
@@ -914,8 +907,16 @@ void QMPServer::handle_memdump(const std::string& cmd) {
         // time (~0.5 GB per emulator over a search run)
         std::vector<uint8_t> data((size_t)size);
         DEBUG_ReadMemory((uint32_t)address, (uint32_t)size, data.data());
-        std::string b64 = base64_encode(data);
-        response << "{\"return\": {\"data\": \"" << b64 << "\", \"size\": " << size << "}}\r\n";
+        const std::string b64 = base64_encode(data);
+        std::string reply;
+        reply.reserve(b64.size() + 64);
+        reply += "{\"return\": {\"data\": \"";
+        reply += b64;
+        reply += "\", \"size\": ";
+        reply += std::to_string(size);
+        reply += "}}\r\n";
+        send_response(reply);
+        return;
     } else {
         if (!DEBUG_SaveMemoryBin(file.c_str(), (uint32_t)address, (uint32_t)size)) {
             send_error("GenericError", "Failed to dump memory");
