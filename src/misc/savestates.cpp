@@ -517,6 +517,17 @@ bool SAVESTATE_CheckPendingRequest() {
     }
     if (error.empty() && !savestate_suppressed_error.empty())
         error = savestate_suppressed_error;
+    // A slot operation copies the machine through string buffers (guest RAM
+    // alone ~16 MB, a stream growing by doubling, diffs and loads copying
+    // again): freed, glibc keeps those pages -- hand them back now.  (macOS
+    // keeps them in its large-block cache, which no call empties: rekit
+    // starts the emulator with MallocLargeCache=0.)
+#if defined(__GLIBC__)
+    if (req == SaveStateRequest::SAVE_MEM || req == SaveStateRequest::LOAD_MEM ||
+        req == SaveStateRequest::DROP_MEM || req == SaveStateRequest::WRITE_MEM ||
+        req == SaveStateRequest::READ_MEM)
+        malloc_trim(0);
+#endif
 
     // Restore previous settings
     savefilename = old_savefilename;
