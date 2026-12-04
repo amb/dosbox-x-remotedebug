@@ -1913,7 +1913,14 @@ private:
 		READ_POD( &render.updating, render.updating );
 		READ_POD( &render.active, render.active );
 		READ_POD( &render.fullFrame, render.fullFrame );
+		/* frameskip is this emulator's setting, not the guest's: a state
+		 * saved by one drawing every frame (frameskip=0) loaded into a
+		 * headless fast-forward one (frameskip=50) would otherwise have
+		 * it draw every frame from then on */
+		const Bitu frameskip_max = render.frameskip.max;
 		READ_POD( &render.frameskip, render.frameskip );
+		render.frameskip.max = frameskip_max;
+		render.frameskip.count = 0;
 		READ_POD( &render.aspect, render.aspect );
 		scalerOperation_t op = render.scale.op;
 		Bitu size = render.scale.size;
