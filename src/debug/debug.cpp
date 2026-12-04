@@ -346,10 +346,12 @@ bool	exitLoop	= false;
 // Heavy Debugging Vars for logging
 #if C_HEAVY_DEBUG
 static ofstream 	cpuLogFile;
-static bool		cpuLog			= false;
+/* cpuLog and zeroProtect are read by the CPU core's fast path too
+ * (core_normal.cpp: DEBUG_HeavyCheckNeeded) */
+bool		cpuLog			= false;
 static int		cpuLogCounter	= 0;
 static int		cpuLogType		= 1;	// log detail
-static bool zeroProtect = false;
+bool zeroProtect = false;
 bool	logHeavy	= false;
 #endif
 
@@ -652,6 +654,14 @@ enum EBreakpoint { BKPNT_UNKNOWN, BKPNT_PHYSICAL, BKPNT_INTERRUPT, BKPNT_MEMORY,
 
 #define BPINT_ALL 0x100
 
+/* The physical breakpoints' filter (CBreakpoint::CheckBreakpoint) and
+ * whether it alone decides -- current, every breakpoint physical: the CPU
+ * core tests it inline before calling DEBUG_HeavyIsBreakpoint
+ * (core_normal.cpp), two calls an instruction that were ~20% of a
+ * fast-forward emulator's main thread. */
+uint64_t debug_bp_filter[1024];
+bool debug_bp_quick = false;
+
 class CBreakpoint
 {
 public:
@@ -732,9 +742,9 @@ private:
 	 * instruction whose bit is clear is no breakpoint, without computing
 	 * its full address or hashing it -- the set lookup alone was ~40% of
 	 * a heavy-debug run's time with a few breakpoints armed */
-	static uint64_t		BPFilter[1024];
 	static bool			BPOnlyPhysical;
-	static void			Changed(void) { BPGeneration++; }
+	/* the filter is debug_bp_filter (global: the CPU core reads it) */
+	static void			Changed(void) { BPGeneration++; debug_bp_quick = false; }
 #if C_HEAVY_DEBUG
 	friend bool DEBUG_HeavyIsBreakpoint(void);
 #endif
@@ -792,7 +802,6 @@ CBreakpoint* CBreakpoint::lastTriggered = nullptr;
 uint64_t CBreakpoint::BPGeneration = 1;
 uint64_t CBreakpoint::BPCachedGeneration = 0;
 std::unordered_set<PhysPt> CBreakpoint::BPPhysical;
-uint64_t CBreakpoint::BPFilter[1024];
 bool CBreakpoint::BPOnlyPhysical = false;
 
 CBreakpoint* CBreakpoint::AddBreakpoint(uint16_t seg, uint32_t off, bool once)
@@ -994,32 +1003,33 @@ void DEBUG_PollFeedClear() {
 bool CBreakpoint::CheckBreakpoint(uint16_t seg, uint32_t off)
 // Checks if breakpoint is valid and should stop execution
 {
-	// Quick exit if there are no breakpoints
-	if (BPoints.empty()) return false;
-
 	if (BPCachedGeneration != BPGeneration) {
 		BPPhysical.clear();
-		memset(BPFilter, 0, sizeof(BPFilter));
+		memset(debug_bp_filter, 0, sizeof(debug_bp_filter));
 		BPOnlyPhysical = true;
 		for (CBreakpoint *bp : BPoints) {
 			if (bp->GetType() == BKPNT_PHYSICAL) {
 				const PhysPt a = (PhysPt)bp->GetLocation();
 				BPPhysical.insert(a);
-				BPFilter[(a >> 6) & 1023] |= (uint64_t)1 << (a & 63);
+				debug_bp_filter[(a >> 6) & 1023] |= (uint64_t)1 << (a & 63);
 			}
 			else if (bp->GetType() != BKPNT_INTERRUPT)
 				BPOnlyPhysical = false;
 		}
 		BPCachedGeneration = BPGeneration;
+		debug_bp_quick = BPOnlyPhysical;
 	}
+	// Quick exit if there are no breakpoints (after the rebuild: the CPU
+	// core's fast path needs the filter current, empty or not)
+	if (BPoints.empty()) return false;
 	if (BPOnlyPhysical) {
 		if (seg == SegValue(cs)) {
 			// GetAddress's CS case: SegPhys(cs) + the offset, cut to 16 bits
 			// in a 16-bit segment -- either way, its low bits are one of these
 			const uint32_t base = (uint32_t)SegPhys(cs);
 			const uint32_t a = base + off, b = base + (off & 0xFFFFu);
-			if (!((BPFilter[(a >> 6) & 1023] >> (a & 63)) & 1) &&
-			    !((BPFilter[(b >> 6) & 1023] >> (b & 63)) & 1))
+			if (!((debug_bp_filter[(a >> 6) & 1023] >> (a & 63)) & 1) &&
+			    !((debug_bp_filter[(b >> 6) & 1023] >> (b & 63)) & 1))
 				return false;
 		}
 		if (BPPhysical.find(GetAddress(seg, off)) == BPPhysical.end())
@@ -7147,8 +7157,11 @@ uint32_t DEBUG_GetRegister(int reg) {
 
         case GDBAction::NONE:
         default:
-            // If paused waiting for GDB command, keep paused
+            // If paused waiting for GDB command, keep paused -- blocked
+            // until there is something to do (the caller services queued
+            // QMP work next), not spinning; 50 ms bounds a missed wake
             if (gdb_cpu_paused && gdbServer->has_client()) {
+                gdbServer->wait_readable(50);
                 return true;
             }
             return false;

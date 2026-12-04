@@ -163,6 +163,27 @@ static INLINE uint32_t Fetchd() {
 
 #define EALookupTable (core.ea_table)
 
+#if C_DEBUG && C_HEAVY_DEBUG
+extern uint64_t debug_bp_filter[1024];
+extern bool debug_bp_quick, cpuLog, logHeavy, zeroProtect, skipFirstInstruction;
+/* False only when DEBUG_HeavyIsBreakpoint would return false and do
+ * nothing: no logging or zero-code duty, no step to skip, the breakpoint
+ * filter current and deciding (debug.cpp), and neither form of this
+ * instruction's address in it (CheckBreakpoint's own test). */
+static inline bool DEBUG_HeavyCheckNeeded(void) {
+#if defined(C_DOSBOX_AGENT)
+	return true;
+#else
+	if (GCC_UNLIKELY(!debug_bp_quick || cpuLog || logHeavy || zeroProtect || skipFirstInstruction))
+		return true;
+	const uint32_t base = (uint32_t)SegPhys(cs);
+	const uint32_t a = base + reg_eip, b = base + (reg_eip & 0xFFFFu);
+	return ((debug_bp_filter[(a >> 6) & 1023] >> (a & 63)) & 1) ||
+	       ((debug_bp_filter[(b >> 6) & 1023] >> (b & 63)) & 1);
+#endif
+}
+#endif
+
 Bits CPU_Core_Normal_Run(void) {
 	if (CPU_Cycles <= 0)
 		return CBRET_NONE;
@@ -179,7 +200,7 @@ Bits CPU_Core_Normal_Run(void) {
 		core.base_val_ds=ds;
 #if C_DEBUG
 #if C_HEAVY_DEBUG
-		if (DEBUG_HeavyIsBreakpoint()) {
+		if (DEBUG_HeavyCheckNeeded() && DEBUG_HeavyIsBreakpoint()) {
 			FillFlags();
 			return (Bits)debugCallback;
 		}

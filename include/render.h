@@ -25,6 +25,9 @@
 // 3: complex scalers on
 #define RENDER_USE_ADVANCED_SCALERS 3
 
+#include <stdint.h>
+#include <vector>
+
 #include "../src/gui/render_scalers.h"
 
 #define RENDER_SKIP_CACHE	16
@@ -189,6 +192,20 @@ extern ScalerLineHandler_t RENDER_DrawLine;
 void RENDER_SetSize(Bitu width,Bitu height,Bitu bpp,float fps,double scrn_ratio);
 bool RENDER_StartUpdate(void);
 void RENDER_EndUpdate(bool abort);
+/* The frame the window was given ``back`` frames before the last (0..7), as
+ * 8-bit RGB -- a screenshot's picture (doubled as a capture is, before the
+ * window's scaler) -- and a count of frames rendered; false if no such
+ * frame is kept. */
+bool RENDER_ShownFrame(unsigned int back, std::vector<uint8_t> &rgb, unsigned int &width,
+                       unsigned int &height, uint64_t &frames);
+/* How many frames RENDER_ShownFrame keeps (``back`` below it). */
+unsigned int RENDER_ShownKept(void);
+/* Pin the first frame rendered from now on (returns the count now); a
+ * later mark replaces it.  RENDER_ShownPinned hands it over once (false
+ * until it is rendered). */
+uint64_t RENDER_ShownMark(void);
+bool RENDER_ShownPinned(std::vector<uint8_t> &rgb, unsigned int &width, unsigned int &height,
+                        uint64_t &frames);
 void RENDER_SetPal(uint8_t entry,uint8_t red,uint8_t green,uint8_t blue);
 bool RENDER_GetForceUpdate(void);
 void RENDER_SetForceUpdate(bool);

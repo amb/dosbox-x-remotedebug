@@ -62,6 +62,11 @@ enum class GDBAction {
     DISCONNECT      // Client disconnected
 };
 
+/* Wake a halted emulation thread blocked in wait_readable: call after
+ * queueing work it services (savestate requests, emulator control, input
+ * events).  Any thread; never blocks. */
+void GDB_WakeHalted();
+
 class GDBServer {
 public:
     /* address is the IPv4 address to listen on. Neither server
@@ -77,6 +82,11 @@ public:
 
     // Called from debug loop
     GDBAction poll();       // Check for clients/data, process commands, return action
+    /* Halted: block until the client sends, a client connects, work is
+     * queued for the emulation thread (GDB_WakeHalted), or timeout_ms --
+     * instead of spinning a core on poll() (every halted emulator ran at
+     * 100% CPU: an autoplay solve's idle workers and main session). */
+    void wait_readable(int timeout_ms);
 
     // State queries
     bool is_running() const { return running; }

@@ -1528,10 +1528,12 @@ bool pausewithinterrupts_enable = false;
 #include <atomic>
 static void PauseDOSBoxLoop(Bitu);  // Forward declaration
 void PushDummySDL(void);  // Forward declaration
+void GDB_WakeHalted();
 static std::atomic<EmulatorControlRequest> pending_control_request{EmulatorControlRequest::NONE};
 
 void EMULATOR_RequestPause() {
     pending_control_request.store(EmulatorControlRequest::PAUSE);
+    GDB_WakeHalted();
 }
 
 void EMULATOR_RequestResume() {
@@ -1544,6 +1546,7 @@ void EMULATOR_RequestResume() {
 
 void EMULATOR_RequestReset(bool dos_only) {
     pending_control_request.store(dos_only ? EmulatorControlRequest::RESET_DOS : EmulatorControlRequest::RESET);
+    GDB_WakeHalted();
 }
 
 bool EMULATOR_IsPaused() {

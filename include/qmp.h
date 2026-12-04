@@ -123,7 +123,7 @@ private:
     void handle_memdump(const std::string& cmd);
     void handle_vga_frame(const std::string& cmd);
     void handle_vga_palette(const std::string& cmd);
-    void handle_screendump(const std::string& cmd);
+    void handle_vga_shown(const std::string& cmd);
     void handle_savestate(const std::string& cmd);
     void handle_loadstate(const std::string& cmd);
     // savestate-mem / loadstate-mem / dropstate-mem: in-memory slots

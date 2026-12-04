@@ -58,8 +58,3 @@ void CAPTURE_AddMidi(bool sysex, Bitu len, uint8_t * data);
 void CAPTURE_VideoStart();
 void CAPTURE_VideoStop();
 
-// Screenshot API for remote debugging
-void CAPTURE_TakeScreenshot();               // Trigger screenshot capture
-bool CAPTURE_IsScreenshotPending();          // Returns true if screenshot is in progress
-std::string CAPTURE_GetLastScreenshotPath(); // Get path of last screenshot (clears after read)
-void CAPTURE_ClearLastScreenshotPath();      // Clear the last screenshot path

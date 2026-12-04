@@ -31,11 +31,13 @@
 #include <sstream>
 #include <map>
 #include "qmp.h"
+void GDB_WakeHalted();  // gdbserver.cpp
 #include "logging.h"
 #include "debug.h"
 #include "hardware.h"
 #include "mouse.h"
 #include "vga.h"
+#include "render.h"
 
 static QMPServer* qmpServer = nullptr;
 
@@ -65,6 +67,38 @@ static std::string base64_encode(const std::vector<uint8_t>& data) {
         if (i + 1 < n) *out++ = base64_chars[(triple >> 6) & 0x3F];
     }
     return result;
+}
+
+// base64 back to bytes (a client's state data); false on a character
+// outside the alphabet
+static bool base64_decode(const std::string& in, std::string& out) {
+    static int8_t value[256];
+    static bool ready = false;
+    if (!ready) {
+        for (int k = 0; k < 256; k++) value[k] = -1;
+        for (int k = 0; k < 64; k++) value[(uint8_t)base64_chars[k]] = (int8_t)k;
+        ready = true;
+    }
+    out.clear();
+    out.reserve(in.size() / 4 * 3);
+    uint32_t acc = 0;
+    int bits = 0;
+    for (const char c : in) {
+        if (c == '=') break;
+        const int8_t v = value[(uint8_t)c];
+        if (v < 0) return false;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back((char)((acc >> bits) & 0xFF));
+        }
+    }
+    return true;
+}
+
+static std::string base64_encode(const std::string& data) {
+    return base64_encode(std::vector<uint8_t>(data.begin(), data.end()));
 }
 
 // Key mapping from QEMU QKeyCode names to DOSBox KBD_KEYS
@@ -547,8 +581,8 @@ const std::vector<QMPServer::CommandTableEntry>& QMPServer::command_table() {
          [](QMPServer& s, const std::string& c) { s.handle_vga_frame(c); }},
         {"vga-palette",
          [](QMPServer& s, const std::string& c) { s.handle_vga_palette(c); }},
-        {"screendump",
-         [](QMPServer& s, const std::string& c) { s.handle_screendump(c); }},
+        {"vga-shown",
+         [](QMPServer& s, const std::string& c) { s.handle_vga_shown(c); }},
         {"savestate",
          [](QMPServer& s, const std::string& c) { s.handle_savestate(c); }},
         {"loadstate",
@@ -630,8 +664,11 @@ void QMPServer::handle_query_commands() {
 }
 
 void QMPServer::queue_input_event(const QMPInputEvent& event) {
-    std::lock_guard<std::mutex> lock(input_queue_mutex);
-    input_queue.push(event);
+    {
+        std::lock_guard<std::mutex> lock(input_queue_mutex);
+        input_queue.push(event);
+    }
+    GDB_WakeHalted();
 }
 
 void QMPServer::process_pending_input_events() {
@@ -878,7 +915,7 @@ void QMPServer::handle_memdump(const std::string& cmd) {
     bool use_temp = file.empty();  // no file: the bytes come back inline
 
     /* memdump is the only QMP handler that reaches into guest state from
-     * the socket thread; savestate, screendump and the input queue all
+     * the socket thread; savestate and the input queue all
      * defer to the emulation thread. When the CPU is stopped for debugging
      * no guest code is executing, so memory is quiescent and reading it
      * here races nothing. Two distinct states qualify and they are tracked by disjoint
@@ -1047,6 +1084,52 @@ void QMPServer::handle_vga_frame(const std::string& cmd) {
     send_response(response.str());
 }
 
+void QMPServer::handle_vga_shown(const std::string& cmd) {
+    // A frame the window was given (RENDER_ShownFrame: a screenshot's
+    // picture), ``back`` frames before the last: 8-bit RGB, inline base64.
+    // Stopped or running (the ring is locked while it is copied).
+    // "mark": true -- pin the first frame rendered from now on (a stopped
+    // guest's next frame); "pinned": true -- that frame, once rendered
+    if (extract_bool(cmd, "mark", false)) {
+        std::ostringstream response;
+        response << "{\"return\": {\"frames\": " << RENDER_ShownMark() << "}}\r\n";
+        send_response(response.str());
+        return;
+    }
+    std::vector<uint8_t> rgb;
+    unsigned int width = 0, height = 0;
+    uint64_t frames = 0;
+    if (extract_bool(cmd, "pinned", false)) {
+        if (!RENDER_ShownPinned(rgb, width, height, frames)) {
+            send_error("GenericError", "vga-shown: the marked frame is not rendered yet");
+            return;
+        }
+        std::ostringstream response;
+        response << "{\"return\": {\"data\": \"" << base64_encode(rgb) << "\""
+                 << ", \"size\": " << rgb.size() << ", \"width\": " << width
+                 << ", \"height\": " << height << ", \"frames\": " << frames
+                 << "}}\r\n";
+        send_response(response.str());
+        return;
+    }
+    const int back = extract_int(cmd, "back", 0);
+    if (back < 0 || !RENDER_ShownFrame((unsigned int)back, rgb, width, height, frames)) {
+        send_error("GenericError",
+                   "vga-shown: no such frame rendered yet (frameskip skips frames; "
+                   "8 are kept)");
+        return;
+    }
+    std::ostringstream response;
+    response << "{\"return\": {\"data\": \"" << base64_encode(rgb) << "\""
+             << ", \"size\": " << rgb.size()
+             << ", \"width\": " << width
+             << ", \"height\": " << height
+             << ", \"frames\": " << frames
+             << ", \"kept\": " << RENDER_ShownKept()
+             << "}}\r\n";
+    send_response(response.str());
+}
+
 void QMPServer::handle_vga_palette(const std::string& cmd) {
     // The optional file argument: the DAC's 256 RGB triples written there
     // (768 bytes), or returned base64-encoded when it is absent.
@@ -1107,105 +1190,6 @@ void QMPServer::handle_vga_palette(const std::string& cmd) {
     send_response(response.str());
 }
 
-void QMPServer::handle_screendump(const std::string& cmd) {
-    // Extract optional file argument
-    std::string args_str = extract_string(cmd, "arguments");
-    if (args_str.empty()) {
-        size_t args_pos = cmd.find("\"arguments\"");
-        if (args_pos != std::string::npos) {
-            size_t brace = cmd.find("{", args_pos);
-            if (brace != std::string::npos) {
-                int depth = 1;
-                size_t end = brace + 1;
-                while (end < cmd.size() && depth > 0) {
-                    if (cmd[end] == '{') depth++;
-                    else if (cmd[end] == '}') depth--;
-                    end++;
-                }
-                args_str = cmd.substr(brace, end - brace);
-            }
-        }
-    }
-
-    std::string file = extract_string(args_str, "file");
-
-    // Clear any previous screenshot path before triggering new capture
-    CAPTURE_ClearLastScreenshotPath();
-
-    // Trigger screenshot capture
-    CAPTURE_TakeScreenshot();
-
-    // Wait for screenshot to complete (poll with timeout)
-    const int timeout_ms = 5000;  // 5 second timeout
-    const int poll_interval_ms = 50;
-    int waited = 0;
-
-    while (CAPTURE_IsScreenshotPending() && waited < timeout_ms) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(poll_interval_ms));
-        waited += poll_interval_ms;
-    }
-
-    if (waited >= timeout_ms) {
-        send_error("GenericError", "Screenshot capture timed out");
-        return;
-    }
-
-    /* The pending flag is cleared when writing the PNG *starts* and the path
-     * is recorded when it ends, so wait for the path itself: a fixed short
-     * sleep reported "no file created" for screenshots that were written. */
-    std::string screenshot_path;
-    for (int waited_path = 0; waited_path < 2000; waited_path += 10) {
-        screenshot_path = CAPTURE_GetLastScreenshotPath();
-        if (!screenshot_path.empty()) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    if (screenshot_path.empty()) {
-        send_error("GenericError", "Screenshot capture failed - no file created");
-        return;
-    }
-
-    std::ostringstream response;
-    if (file.empty()) {
-        // Return base64-encoded screenshot data
-        std::ifstream infile(screenshot_path, std::ios::binary);
-        if (!infile) {
-            send_error("GenericError", "Failed to read screenshot file");
-            return;
-        }
-
-        std::vector<uint8_t> data((std::istreambuf_iterator<char>(infile)),
-                                   std::istreambuf_iterator<char>());
-        infile.close();
-
-        std::string b64 = base64_encode(data);
-        response << "{\"return\": {\"data\": \"" << b64 << "\", \"size\": " << data.size()
-                 << ", \"format\": \"png\", \"file\": \"" << json_escape(screenshot_path)
-                 << "\"}}\r\n";
-    } else {
-        // Copy to requested file path
-        std::ifstream src(screenshot_path, std::ios::binary);
-        std::ofstream dst(file, std::ios::binary);
-        if (!src || !dst) {
-            send_error("GenericError", "Failed to copy screenshot to " + file);
-            return;
-        }
-        dst << src.rdbuf();
-        src.close();
-        dst.close();
-
-        // Get file size
-        std::ifstream check(file, std::ios::binary | std::ios::ate);
-        size_t size = check.tellg();
-        check.close();
-
-        response << "{\"return\": {\"file\": \"" << json_escape(file)
-                 << "\", \"size\": " << size
-                 << ", \"format\": \"png\"}}\r\n";
-    }
-
-    send_response(response.str());
-}
-
 void QMPServer::handle_savestate(const std::string& cmd) {
     // Extract file argument (required)
     std::string args_str = extract_string(cmd, "arguments");
@@ -1226,11 +1210,9 @@ void QMPServer::handle_savestate(const std::string& cmd) {
         }
     }
 
+    // "file": the savestate zip written there; without one it is the
+    // reply's "data" (base64: no file)
     std::string file = extract_string(args_str, "file");
-    if (file.empty()) {
-        send_error("GenericError", "Missing required 'file' argument");
-        return;
-    }
 
     // Request save state (async, processed by main thread)
     SAVESTATE_RequestSave(file);
@@ -1240,7 +1222,13 @@ void QMPServer::handle_savestate(const std::string& cmd) {
         send_error("GenericError", "Save state operation timed out");
         return;
     }
-    if (error.empty()) {
+    if (error.empty() && file.empty()) {
+        const std::string data = SAVESTATE_TakeData();
+        std::ostringstream response;
+        response << "{\"return\": {\"data\": \"" << base64_encode(data)
+                 << "\", \"size\": " << data.size() << "}}\r\n";
+        send_response(response.str());
+    } else if (error.empty()) {
         std::ostringstream response;
         response << "{\"return\": {\"file\": \"" << json_escape(file) << "\"}}\r\n";
         send_response(response.str());
@@ -1280,11 +1268,17 @@ void QMPServer::handle_statemem(const std::string& op, const std::string& cmd) {
     }
     std::string base =
         op == "save" || op == "read" ? extract_string(args_str, "base") : std::string();
+    // write/read: a "file", or without one the slot's bytes inline --
+    // writestate-mem returns them as "data", readstate-mem takes "data"
+    // (base64)
     std::string file =
         op == "write" || op == "read" ? extract_string(args_str, "file") : std::string();
-    if ((op == "write" || op == "read") && file.empty()) {
-        send_error("GenericError", "Missing required 'file' argument");
-        return;
+    std::string data;
+    if (op == "read" && file.empty()) {
+        if (!base64_decode(extract_string(args_str, "data"), data) || data.empty()) {
+            send_error("GenericError", "readstate-mem needs a 'file' or base64 'data'");
+            return;
+        }
     }
     // readstate-mem "check": false -- the base is trusted to be the same
     // guest state; two emulators' are never byte-identical (host clocks in
@@ -1292,7 +1286,7 @@ void QMPServer::handle_statemem(const std::string& op, const std::string& cmd) {
     // its base by other means (the same start and input) skips the
     // fingerprint comparison
     bool check = op != "read" || extract_bool(args_str, "check", true);
-    SAVESTATE_RequestMem(op, name, base, file, check);
+    SAVESTATE_RequestMem(op, name, base, file, check, std::move(data));
     std::string error;
     if (!SAVESTATE_WaitForCompletion(error, 30000)) {
         send_error("GenericError", "State slot operation timed out");
@@ -1304,7 +1298,10 @@ void QMPServer::handle_statemem(const std::string& op, const std::string& cmd) {
     }
     std::ostringstream response;
     response << "{\"return\": {\"name\": \"" << json_escape(name) << "\", \"bytes\": "
-             << SAVESTATE_LastBytes() << "}}\r\n";
+             << SAVESTATE_LastBytes();
+    if (op == "write" && file.empty())
+        response << ", \"data\": \"" << base64_encode(SAVESTATE_TakeData()) << "\"";
+    response << "}}\r\n";
     send_response(response.str());
 }
 
@@ -1415,22 +1412,24 @@ void QMPServer::handle_loadstate(const std::string& cmd) {
         }
     }
 
+    // a "file", or the savestate zip's bytes inline as base64 "data"
     std::string file = extract_string(args_str, "file");
+    std::string data;
     if (file.empty()) {
-        send_error("GenericError", "Missing required 'file' argument");
-        return;
+        if (!base64_decode(extract_string(args_str, "data"), data) || data.empty()) {
+            send_error("GenericError", "loadstate needs a 'file' or base64 'data'");
+            return;
+        }
+    } else {
+        std::ifstream check(file);
+        if (!check.good()) {
+            send_error("GenericError", "State file not found: " + file);
+            return;
+        }
     }
-
-    // Check if file exists
-    std::ifstream check(file);
-    if (!check.good()) {
-        send_error("GenericError", "State file not found: " + file);
-        return;
-    }
-    check.close();
 
     // Request load state (async, processed by main thread)
-    SAVESTATE_RequestLoad(file);
+    SAVESTATE_RequestLoad(file, std::move(data));
 
     std::string error;
     if (!SAVESTATE_WaitForCompletion(error, 30000)) {

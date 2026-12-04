@@ -365,6 +365,7 @@ void PreviousSaveSlot_Run(void) { PreviousSaveSlot(true); }
 void LastAutoSaveSlot_Run(void) { LastAutoSaveSlot(true); }
 
 #if C_REMOTEDEBUG
+void GDB_WakeHalted();
 // Request save state to file (called from QMP thread)
 void SAVESTATE_RequestSave(const std::string& filepath) {
     std::lock_guard<std::mutex> lock(savestate_mutex);
@@ -372,29 +373,84 @@ void SAVESTATE_RequestSave(const std::string& filepath) {
     savestate_result_error.clear();
     savestate_request_complete.store(false);
     pending_savestate_request.store(SaveStateRequest::SAVE);
+    GDB_WakeHalted();
 }
 
-// Request load state from file (called from QMP thread)
-void SAVESTATE_RequestLoad(const std::string& filepath) {
+/* A savestate zip held in memory: load() reads one (loadstate with
+ * "data"), save() writes one (savestate without a file: savestate_to_memory)
+ * through these minizip I/O functions instead of a file. */
+static std::string savestate_load_data;
+static std::string savestate_save_data;
+static bool savestate_to_memory = false;
+struct MemZip { std::string* data; ZPOS64_T pos; };
+static voidpf ZCALLBACK memzip_open(voidpf opaque, const void*, int) {
+    return new MemZip{static_cast<std::string*>(opaque), 0};
+}
+static uLong ZCALLBACK memzip_read(voidpf, voidpf stream, void* buf, uLong size) {
+    MemZip* z = static_cast<MemZip*>(stream);
+    const ZPOS64_T left = z->pos < z->data->size() ? z->data->size() - z->pos : 0;
+    const uLong n = (uLong)std::min<ZPOS64_T>(size, left);
+    memcpy(buf, z->data->data() + z->pos, n);
+    z->pos += n;
+    return n;
+}
+static uLong ZCALLBACK memzip_write(voidpf, voidpf stream, const void* buf, uLong size) {
+    MemZip* z = static_cast<MemZip*>(stream);
+    if (z->pos + size > z->data->size()) z->data->resize((size_t)(z->pos + size));
+    memcpy(&(*z->data)[(size_t)z->pos], buf, size);
+    z->pos += size;
+    return size;
+}
+static ZPOS64_T ZCALLBACK memzip_tell(voidpf, voidpf stream) {
+    return static_cast<MemZip*>(stream)->pos;
+}
+static long ZCALLBACK memzip_seek(voidpf, voidpf stream, ZPOS64_T offset, int origin) {
+    MemZip* z = static_cast<MemZip*>(stream);
+    ZPOS64_T to;
+    switch (origin) {
+    case ZLIB_FILEFUNC_SEEK_SET: to = offset; break;
+    case ZLIB_FILEFUNC_SEEK_CUR: to = z->pos + offset; break;
+    case ZLIB_FILEFUNC_SEEK_END: to = z->data->size() + offset; break;
+    default: return -1;
+    }
+    if (to > z->data->size()) return -1;
+    z->pos = to;
+    return 0;
+}
+static int ZCALLBACK memzip_close(voidpf, voidpf stream) {
+    delete static_cast<MemZip*>(stream);
+    return 0;
+}
+static int ZCALLBACK memzip_error(voidpf, voidpf) { return 0; }
+
+// Request load state from file (called from QMP thread); with ``data`` (a
+// savestate zip's bytes) the file is not read
+void SAVESTATE_RequestLoad(const std::string& filepath, std::string data) {
     std::lock_guard<std::mutex> lock(savestate_mutex);
+    savestate_load_data = std::move(data);
     pending_savestate_path = filepath;
     savestate_result_error.clear();
     savestate_request_complete.store(false);
     pending_savestate_request.store(SaveStateRequest::LOAD);
+    GDB_WakeHalted();
 }
 
 // In-memory slot requests (called from QMP thread)
 static std::string pending_savestate_base;
 static std::string pending_savestate_file;
+static std::string pending_savestate_data;  // read with no file: the slot's bytes
+static std::string savestate_result_data;   // write with no file: the slot's bytes
 static bool pending_savestate_check = true;
 static size_t savestate_result_bytes = 0;
 void SAVESTATE_RequestMem(const std::string& op, const std::string& name,
                           const std::string& base, const std::string& file,
-                          bool check) {
+                          bool check, std::string data) {
     std::lock_guard<std::mutex> lock(savestate_mutex);
     pending_savestate_path = name;
     pending_savestate_base = base;
     pending_savestate_file = file;
+    pending_savestate_data = std::move(data);
+    savestate_result_data.clear();
     pending_savestate_check = check;
     savestate_result_error.clear();
     savestate_result_bytes = 0;
@@ -404,11 +460,19 @@ void SAVESTATE_RequestMem(const std::string& op, const std::string& name,
                                     : op == "write" ? SaveStateRequest::WRITE_MEM
                                     : op == "read"  ? SaveStateRequest::READ_MEM
                                                     : SaveStateRequest::DROP_MEM);
+    GDB_WakeHalted();
 }
 
 size_t SAVESTATE_LastBytes() {
     std::lock_guard<std::mutex> lock(savestate_mutex);
     return savestate_result_bytes;
+}
+
+std::string SAVESTATE_TakeData() {
+    std::lock_guard<std::mutex> lock(savestate_mutex);
+    std::string out;
+    out.swap(savestate_result_data);
+    return out;
 }
 
 // Check if request is still pending
@@ -469,12 +533,13 @@ bool SAVESTATE_CheckPendingRequest() {
      * function returns. */
     SaveStateDialogSuppressor no_dialogs;
 
-    std::string base, slot_file;
+    std::string base, slot_file, slot_data, out_data;
     bool check = true;
     {
         std::lock_guard<std::mutex> lock(savestate_mutex);
         base = pending_savestate_base;
         slot_file = pending_savestate_file;
+        slot_data.swap(pending_savestate_data);
         check = pending_savestate_check;
     }
     size_t bytes = 0;
@@ -489,14 +554,28 @@ bool SAVESTATE_CheckPendingRequest() {
         } else if (req == SaveStateRequest::DROP_MEM) {
             SaveState::instance().dropMem(filepath);
         } else if (req == SaveStateRequest::WRITE_MEM) {
-            SaveState::instance().writeMem(filepath, slot_file);
+            if (slot_file.empty())
+                out_data = SaveState::instance().encodeMem(filepath);
+            else
+                SaveState::instance().writeMem(filepath, slot_file);
             bytes = SaveState::instance().memBytes(filepath);
         } else if (req == SaveStateRequest::READ_MEM) {
-            SaveState::instance().readMem(filepath, slot_file, base, check);
+            if (slot_file.empty())
+                SaveState::instance().decodeMem(filepath, slot_data, base, check, "the data");
+            else
+                SaveState::instance().readMem(filepath, slot_file, base, check);
             bytes = SaveState::instance().memBytes(filepath);
         } else if (req == SaveStateRequest::SAVE) {
-            LOG_MSG("SAVESTATE: Saving to file: %s", filepath.c_str());
+            // no file: the zip in memory, handed back as the reply's data
+            savestate_to_memory = filepath.empty();
+            LOG_MSG("SAVESTATE: Saving to %s", savestate_to_memory ? "data" : filepath.c_str());
             SaveState::instance().save(0);  // Slot doesn't matter when use_save_file is true
+            if (savestate_to_memory) {
+                savestate_to_memory = false;
+                out_data.swap(savestate_save_data);
+                std::string().swap(savestate_save_data);
+                bytes = out_data.size();
+            }
         } else if (req == SaveStateRequest::LOAD) {
             LOG_MSG("SAVESTATE: Loading from file: %s", filepath.c_str());
             if (!GFX_IsFullscreen() && render.aspect) GFX_LosingFocus();
@@ -504,6 +583,10 @@ bool SAVESTATE_CheckPendingRequest() {
 #if defined(USE_TTF)
             if (ttf.inUse) resetFontSize();
 #endif
+        }
+        if (req == SaveStateRequest::LOAD) {
+            std::lock_guard<std::mutex> lock(savestate_mutex);
+            std::string().swap(savestate_load_data);
         }
     } catch (const SaveState::Error& err) {
         error = err;
@@ -540,6 +623,7 @@ bool SAVESTATE_CheckPendingRequest() {
         std::lock_guard<std::mutex> lock(savestate_mutex);
         savestate_result_error = error;
         savestate_result_bytes = bytes;
+        savestate_result_data.swap(out_data);
     }
     pending_savestate_request.store(SaveStateRequest::NONE);
     savestate_request_complete.store(true);
@@ -819,7 +903,7 @@ void SaveState::loadMem(const std::string& name) const {
  * endian: "DBXSLOT1", u32 base name length, the name, u64 base fingerprint,
  * u64 fingerprint, u64 raw size, u64 compressed size, then zlib of: u32
  * components, each u32 name length, name, u64 size, bytes. */
-void SaveState::writeMem(const std::string& name, const std::string& file) const {
+std::string SaveState::encodeMem(const std::string& name) const {
     auto it = mem_slots.find(name);
     if (it == mem_slots.end()) throw Error("no memory slot '" + name + "'");
     const MemSlot& slot = it->second;
@@ -850,12 +934,16 @@ void SaveState::writeMem(const std::string& name, const std::string& file) const
     put64(head, slot.fp);
     put64(head, raw.size());
     put64(head, packed.size());
+    return head + packed;
+}
+
+void SaveState::writeMem(const std::string& name, const std::string& file) const {
+    const std::string data = encodeMem(name);
     std::string tmp = file + ".part";
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) throw Error("cannot write " + tmp);
-        out.write(head.data(), std::streamsize(head.size()));
-        out.write(packed.data(), std::streamsize(packed.size()));
+        out.write(data.data(), std::streamsize(data.size()));
         if (!out) throw Error("writing " + tmp + " failed");
     }
     if (std::rename(tmp.c_str(), file.c_str()) != 0) throw Error("cannot rename " + tmp);
@@ -872,29 +960,37 @@ void SaveState::readMem(const std::string& name, const std::string& file, const 
     std::ifstream in(file, std::ios::binary);
     if (!in) throw Error("cannot read " + file);
     std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    decodeMem(name, data, base, check, file);
+}
+
+/* A slot's bytes (encodeMem: what writeMem writes) as slot ``name``;
+ * ``label`` names them in errors (a file, or "the data"). */
+void SaveState::decodeMem(const std::string& name, const std::string& data, const std::string& base,
+                          bool check, const std::string& label) {
+    if (name.empty()) throw Error("a memory slot needs a name");
     if (data.size() < 12 || data.compare(0, 8, SLOT_MAGIC, 8) != 0)
-        throw Error(file + " is not a memory slot file");
+        throw Error(label + " is not a memory slot");
     size_t at = 8;
     uint32_t base_len = get32(data, at);
     at += 4;
-    if (at + base_len + 32 > data.size()) throw Error(file + " is truncated");
-    std::string file_base = data.substr(at, base_len);
+    if (at + base_len + 32 > data.size()) throw Error(label + " is truncated");
+    std::string slot_base = data.substr(at, base_len);
     at += base_len;
     uint64_t base_fp = get64(data, at), fp = get64(data, at + 8);
     uint64_t raw_size = get64(data, at + 16), packed_size = get64(data, at + 24);
     at += 32;
-    if (at + packed_size != data.size()) throw Error(file + " is truncated");
+    if (at + packed_size != data.size()) throw Error(label + " is truncated");
     MemSlot slot;
-    slot.base = base.empty() ? file_base : base;
+    slot.base = base.empty() ? slot_base : base;
     uint64_t have_fp = 0;
     if (!slot.base.empty()) {
         auto bt = mem_slots.find(slot.base);
-        if (bt == mem_slots.end()) throw Error("no memory slot '" + slot.base + "' (the base of " + file + ")");
+        if (bt == mem_slots.end()) throw Error("no memory slot '" + slot.base + "' (the base of " + label + ")");
         have_fp = bt->second.fp;
         if (check && have_fp != base_fp)
-            throw Error("slot '" + slot.base + "' is not the state " + file + " was saved against");
+            throw Error("slot '" + slot.base + "' is not the state " + label + " was saved against");
     } else if (base_len != 0) {
-        throw Error(file + " needs its base '" + file_base + "'");
+        throw Error(label + " needs its base '" + slot_base + "'");
     }
     if (slot.base == name) throw Error("a slot cannot be its own base");
     refuse_if_base(name);
@@ -903,29 +999,29 @@ void SaveState::readMem(const std::string& name, const std::string& file, const 
     if (uncompress(reinterpret_cast<Bytef*>(&raw[0]), &raw_len,
                    reinterpret_cast<const Bytef*>(data.data() + at), uLong(packed_size)) != Z_OK
         || raw_len != raw_size)
-        throw Error(file + ": its data does not decompress");
+        throw Error(label + ": its data does not decompress");
     size_t p = 0;
-    if (raw.size() < 4) throw Error(file + ": no components");
+    if (raw.size() < 4) throw Error(label + ": no components");
     uint32_t count = get32(raw, p);
     p += 4;
     for (uint32_t k = 0; k < count; k++) {
-        if (p + 4 > raw.size()) throw Error(file + ": a component is truncated");
+        if (p + 4 > raw.size()) throw Error(label + ": a component is truncated");
         uint32_t nlen = get32(raw, p);
         p += 4;
-        if (p + nlen + 8 > raw.size()) throw Error(file + ": a component is truncated");
+        if (p + nlen + 8 > raw.size()) throw Error(label + ": a component is truncated");
         std::string cname = raw.substr(p, nlen);
         p += nlen;
         uint64_t size = get64(raw, p);
         p += 8;
-        if (p + size > raw.size()) throw Error(file + ": a component is truncated");
+        if (p + size > raw.size()) throw Error(label + ": a component is truncated");
         slot.bytes += size_t(size);
         slot.comps[cname] = raw.substr(p, size_t(size));
         p += size_t(size);
     }
-    // the data as written (against the file's base fingerprint), then the
+    // the data as written (against the label's base fingerprint), then the
     // slot's own here (against this base's)
     if (slot_fingerprint(slot, base_fp) != fp)
-        throw Error(file + ": its fingerprint does not match its data");
+        throw Error(label + ": its fingerprint does not match its data");
     slot.fp = slot_fingerprint(slot, have_fp);
     mem_slots[name] = std::move(slot);
 }
@@ -986,7 +1082,10 @@ void SaveState::save(size_t slot) { //throw (Error)
 #endif
 	int errclose;
 	std::string save;
-	if (use_save_file && savefilename.size()) {
+	const bool to_memory = savestate_to_memory;
+	if (to_memory) {
+		save = "data";  // savestate_save_data: no file, no slot directory
+	} else if (use_save_file && savefilename.size()) {
 		/* A caller that names a file (QMP savestate, a script) needs no slot
 		 * directory.  This used to create one anyway, leaving an empty
 		 * `save/` in the program's own directory for every snapshot taken
@@ -1010,12 +1109,24 @@ void SaveState::save(size_t slot) { //throw (Error)
 	{
 		const char *global_comment = "DOSBox-X save state";
 		zlib_filefunc64_def ffunc;
+		if (to_memory) {
+			savestate_save_data.clear();
+			ffunc.zopen64_file = memzip_open;
+			ffunc.zread_file = memzip_read;
+			ffunc.zwrite_file = memzip_write;
+			ffunc.ztell64_file = memzip_tell;
+			ffunc.zseek64_file = memzip_seek;
+			ffunc.zclose_file = memzip_close;
+			ffunc.zerror_file = memzip_error;
+			ffunc.opaque = &savestate_save_data;
+		} else {
 #ifdef USEWIN32IOAPI
 		fill_win32_filefunc64A(&ffunc);
 #else
 		fill_fopen64_filefunc(&ffunc);
 #endif
 		remove(save.c_str());
+		}
 		zf = zipOpen2_64(save.c_str(),APPEND_STATUS_CREATE,&global_comment,&ffunc);
 	}
 	if (zf == NULL) { save_err = true; goto done; }
@@ -1103,7 +1214,7 @@ done:
 		if (errclose != ZIP_OK) save_err = true;
 	}
 
-	if (!dos_kernel_disabled) flagged_backup((char *)save.c_str());
+	if (!dos_kernel_disabled && !to_memory) flagged_backup((char *)save.c_str());
 
 	if (save_err)
 		notifyError(MSG_Get("SAVE_FAILED"));
@@ -1155,27 +1266,39 @@ void SaveState::load(size_t slot) const { //throw (Error)
 	std::stringstream slotname;
 	slotname << slot+1;
 	std::string save=use_save_file&&savefilename.size()?savefilename:temp+slotname.str()+".sav";
+	const bool from_memory = !savestate_load_data.empty();
 	std::ifstream check_slot;
-	check_slot.open(save.c_str(), std::ifstream::in);
-	if(check_slot.fail()) {
+	if (!from_memory) check_slot.open(save.c_str(), std::ifstream::in);
+	if(!from_memory && check_slot.fail()) {
 		LOG_MSG("No saved slot - %d (%s)",(int)slot+1,save.c_str());
 		notifyError(use_save_file&&savefilename.size()?"The selected save file is currently empty.":"The selected save slot is an empty slot.", false);
 		load_err=true;
 		return;
 	}
-	check_slot.close();
-    LOG_MSG("Loading state from slot: %d (%s)", (int)slot + 1, save.c_str());
+	if (!from_memory) check_slot.close();
+    LOG_MSG("Loading state from slot: %d (%s)", (int)slot + 1, from_memory ? "data" : save.c_str());
 
 	unz_file_info64 file_info;
 	unzFile zf;
 	{
 		zlib_filefunc64_def ffunc;
+		if (from_memory) {
+			ffunc.zopen64_file = memzip_open;
+			ffunc.zread_file = memzip_read;
+			ffunc.zwrite_file = memzip_write;
+			ffunc.ztell64_file = memzip_tell;
+			ffunc.zseek64_file = memzip_seek;
+			ffunc.zclose_file = memzip_close;
+			ffunc.zerror_file = memzip_error;
+			ffunc.opaque = const_cast<std::string*>(&savestate_load_data);
+		} else {
 #ifdef USEWIN32IOAPI
 		fill_win32_filefunc64A(&ffunc);
 #else
 		fill_fopen64_filefunc(&ffunc);
 #endif
-		zf = unzOpen2_64(save.c_str(),&ffunc);
+		}
+		zf = unzOpen2_64(from_memory ? "data" : save.c_str(),&ffunc);
 	}
 	if (zf == NULL) { load_err=true; goto done; }
 

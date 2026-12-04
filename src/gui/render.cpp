@@ -27,6 +27,7 @@
 #include "logging.h"
 #include "video.h"
 #include "render.h"
+#include <mutex>
 #include "setup.h"
 #include "control.h"
 #include "mapper.h"
@@ -470,6 +471,152 @@ void AspectRatio_mapper_shortcut(bool pressed) {
     }
 }
 
+/* The shown frame (QMP vga-shown): the frame the window was given, from the
+ * scaler's source cache -- the buffer screen captures (CAPTURE_AddImage)
+ * read -- kept at the end of every rendered frame and given as 8-bit RGB
+ * with the same pixel conversion and the same line/column doubling as a
+ * capture: the screenshot's picture, before the window's scaler.  The last SHOWN_RING
+ * frames are kept.  A frame frameskip skips is never rendered,
+ * so never shown. */
+static const unsigned int SHOWN_RING = 8u;
+/* A frame as rendered: the source lines' pixels as they are (8, 15, 16 or
+ * 32 bpp) with the palette and the doubling -- copied at the end of the
+ * frame (a memcpy a line), converted to RGB only when a client asks
+ * (shown_rgb): a fast session renders frames nobody reads, and converting
+ * each was 9% of a Cannon Fodder worker emulator's main thread. */
+struct ShownFrame {
+    std::vector<uint8_t> raw;
+    unsigned int width = 0, height = 0, bpp = 0;  // the source's
+    bool dblw = false, dblh = false;
+    uint8_t pal[256 * 4];
+};
+static ShownFrame shown_ring[SHOWN_RING];
+static uint64_t shown_frames = 0;
+/* the ring is written by the emulation thread and read by QMP's, which
+ * may ask while the guest runs (a wall-clock run's screenshot) */
+static std::mutex shown_mutex;
+/* A frame pinned for a client (RENDER_ShownMark): the first rendered after
+ * the mark, kept until the next mark however many frames follow it -- a
+ * stopped guest's "next frame" may come long after the ring has moved on. */
+static uint64_t shown_mark = UINT64_MAX;
+static ShownFrame shown_pinned;
+static bool shown_pinned_ready = false;
+
+static unsigned int shown_bytes(unsigned int bpp) {
+    return bpp == 8 ? 1u : bpp == 32 ? 4u : 2u;
+}
+
+static void RENDER_KeepShownFrame(void) {
+    const Bitu width = render.src.width, height = render.src.height, bpp = render.src.bpp;
+    if (!scalerSourceCacheBuffer || width == 0 || height == 0) return;
+    if (bpp != 8 && bpp != 15 && bpp != 16 && bpp != 32) return;
+    std::lock_guard<std::mutex> lock(shown_mutex);
+    ShownFrame& f = shown_ring[shown_frames % SHOWN_RING];
+    f.width = (unsigned int)width;
+    f.height = (unsigned int)height;
+    f.bpp = (unsigned int)bpp;
+    /* doubled as CAPTURE_AddImage doubles: only when the two differ */
+    f.dblw = render.src.dblw != render.src.dblh && render.src.dblw;
+    f.dblh = render.src.dblw != render.src.dblh && render.src.dblh;
+    const size_t row = (size_t)width * shown_bytes(f.bpp);
+    f.raw.resize(row * height);
+    for (Bitu y = 0; y < height; y++)
+        memcpy(f.raw.data() + y * row,
+               (const uint8_t*)scalerSourceCacheBuffer + y * render.scale.cachePitch, row);
+    if (bpp == 8) memcpy(f.pal, &render.pal.rgb, sizeof(f.pal));
+    if (shown_frames == shown_mark) {  // the first frame after the mark
+        shown_pinned = f;
+        shown_pinned_ready = true;
+        shown_mark = UINT64_MAX;
+    }
+    shown_frames++;
+}
+
+/* Frame ``f`` as 8-bit RGB, with the same pixel conversion and doubling
+ * as a capture (CAPTURE_AddImage): the screenshot's picture. */
+static void shown_rgb(const ShownFrame& f, std::vector<uint8_t>& rgb, unsigned int& width,
+                      unsigned int& height) {
+    const unsigned int sx = f.dblw ? 2u : 1u, sy = f.dblh ? 2u : 1u;
+    width = f.width * sx;
+    height = f.height * sy;
+    rgb.resize((size_t)width * height * 3u);
+    const size_t row = (size_t)width * 3u, src_row = (size_t)f.width * shown_bytes(f.bpp);
+    uint8_t* out = rgb.data();
+    for (unsigned int y = 0; y < f.height; y++) {
+        const uint8_t* line = f.raw.data() + y * src_row;
+        uint8_t* const row0 = out;
+        for (unsigned int x = 0; x < f.width; x++, out += 3 * sx) {
+            switch (f.bpp) {
+            case 8: {
+                const uint8_t* p = f.pal + line[x] * 4u;
+                out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
+                break;
+            }
+            case 15: {
+                uint16_t px;
+                memcpy(&px, line + 2u * x, 2);
+                out[0] = (uint8_t)(((px & 0x7c00) * 0x21) >> 12);
+                out[1] = (uint8_t)(((px & 0x03e0) * 0x21) >> 7);
+                out[2] = (uint8_t)(((px & 0x001f) * 0x21) >> 2);
+                break;
+            }
+            case 16: {
+                uint16_t px;
+                memcpy(&px, line + 2u * x, 2);
+                out[0] = (uint8_t)(((px & 0xf800) * 0x21) >> 13);
+                out[1] = (uint8_t)(((px & 0x07e0) * 0x41) >> 9);
+                out[2] = (uint8_t)(((px & 0x001f) * 0x21) >> 2);
+                break;
+            }
+            default: { /* 32: as CAPTURE_AddImage reads it (BGR, png_set_bgr) */
+                const uint8_t* p = line + x * 4u;
+#if defined(MACOSX) && !C_SDL2
+                out[0] = p[1]; out[1] = p[2]; out[2] = p[3];
+#else
+                out[0] = p[2]; out[1] = p[1]; out[2] = p[0];
+#endif
+                break;
+            }
+            }
+            if (f.dblw) { out[3] = out[0]; out[4] = out[1]; out[5] = out[2]; }
+        }
+        if (f.dblh) {
+            memcpy(out, row0, row);
+            out += row;
+        }
+    }
+}
+
+unsigned int RENDER_ShownKept(void) { return SHOWN_RING; }
+
+uint64_t RENDER_ShownMark(void) {
+    std::lock_guard<std::mutex> lock(shown_mutex);
+    shown_mark = shown_frames;
+    shown_pinned_ready = false;
+    std::vector<uint8_t>().swap(shown_pinned.raw);
+    return shown_frames;
+}
+
+bool RENDER_ShownPinned(std::vector<uint8_t>& rgb, unsigned int& width, unsigned int& height,
+                        uint64_t& frames) {
+    std::lock_guard<std::mutex> lock(shown_mutex);
+    frames = shown_frames;
+    if (!shown_pinned_ready) return false;
+    shown_rgb(shown_pinned, rgb, width, height);
+    std::vector<uint8_t>().swap(shown_pinned.raw);
+    shown_pinned_ready = false;
+    return true;
+}
+
+bool RENDER_ShownFrame(unsigned int back, std::vector<uint8_t>& rgb, unsigned int& width,
+                       unsigned int& height, uint64_t& frames) {
+    std::lock_guard<std::mutex> lock(shown_mutex);
+    frames = shown_frames;
+    if (back >= SHOWN_RING || shown_frames <= back) return false;
+    shown_rgb(shown_ring[(shown_frames - 1u - back) % SHOWN_RING], rgb, width, height);
+    return true;
+}
+
 void VGA_DebugOverlay();
 
 void RENDER_EndUpdate( bool abort ) {
@@ -488,6 +635,7 @@ void RENDER_EndUpdate( bool abort ) {
         GFX_EndUpdate(nullptr);
     }
     else {
+        if (!abort) RENDER_KeepShownFrame();
         if (GCC_UNLIKELY(CaptureState & (CAPTURE_IMAGE|CAPTURE_VIDEO))) {
             Bitu pitch, flags;
             flags = 0;

@@ -21,6 +21,8 @@
 #if C_REMOTEDEBUG
 
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/select.h>
 #include <netinet/tcp.h>
 #include <stdexcept>
 #include "gdbserver.h"
@@ -56,13 +58,49 @@ static inline uint32_t swap32(uint32_t x) {
             ((x << 24) & 0xff000000));
 }
 
+/* The wake pipe (wait_readable): a byte in it means work was queued. */
+static int wake_pipe[2] = {-1, -1};
+
+void GDB_WakeHalted() {
+    if (wake_pipe[1] < 0) return;
+    const char c = 1;
+    /* full pipe: a wake is pending already */
+    ssize_t n = write(wake_pipe[1], &c, 1);
+    (void)n;
+}
+
 void GDBServer::start() {
     if (running) {
         LOG(LOG_REMOTE, LOG_WARN)("GDBServer: Already running");
         return;
     }
     setup_socket();
+    if (wake_pipe[0] < 0 && pipe(wake_pipe) == 0) {
+        for (int fd : wake_pipe) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    }
     running = true;
+}
+
+void GDBServer::wait_readable(int timeout_ms) {
+    const int sock = client_fd >= 0 ? client_fd : server_fd;
+    if (sock < 0) return;
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(sock, &fds);
+    int top = sock;
+    if (wake_pipe[0] >= 0) {
+        FD_SET(wake_pipe[0], &fds);
+        if (wake_pipe[0] > top) top = wake_pipe[0];
+    }
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    if (select(top + 1, &fds, nullptr, nullptr, &tv) > 0 && wake_pipe[0] >= 0 &&
+        FD_ISSET(wake_pipe[0], &fds)) {
+        char buf[64];
+        while (read(wake_pipe[0], buf, sizeof(buf)) > 0) {
+        }
+    }
 }
 
 void GDBServer::stop() {

@@ -384,6 +384,10 @@ public:
     void writeMem(const std::string& name, const std::string& file) const;  //throw (Error)
     void readMem(const std::string& name, const std::string& file,
                  const std::string& base, bool check = true);       //throw (Error)
+    /* writeMem/readMem without the file: the slot's bytes in memory */
+    std::string encodeMem(const std::string& name) const;           //throw (Error)
+    void decodeMem(const std::string& name, const std::string& data, const std::string& base,
+                   bool check, const std::string& label);           //throw (Error)
     size_t memBytes(const std::string& name) const;
     bool isEmpty(size_t slot) const;
     void removeState(size_t slot) const;
@@ -514,15 +518,18 @@ void readString(std::istream& stream, std::string& data)
 #if C_REMOTEDEBUG
 // Async save/load state API for QMP
 void SAVESTATE_RequestSave(const std::string& filepath);
-void SAVESTATE_RequestLoad(const std::string& filepath);
+/* with ``data`` (a savestate zip's bytes) instead of reading ``filepath`` */
+void SAVESTATE_RequestLoad(const std::string& filepath, std::string data);
 /* In-memory slots: op is "save", "load", "drop", "write" (the slot to
- * ``file``) or "read" (``file`` as the slot); base for "save" and "read"
- * (empty: the file's own).  After completion, SAVESTATE_LastBytes() is the
- * slot's stored size. */
+ * ``file``, or with no file its bytes to SAVESTATE_TakeData()) or "read"
+ * (``file``, or with no file ``data``, as the slot); base for "save" and
+ * "read" (empty: the file's own).  After completion, SAVESTATE_LastBytes()
+ * is the slot's stored size. */
 void SAVESTATE_RequestMem(const std::string& op, const std::string& name,
                           const std::string& base, const std::string& file,
-                          bool check);
+                          bool check, std::string data);
 size_t SAVESTATE_LastBytes();
+std::string SAVESTATE_TakeData();
 bool SAVESTATE_IsPending();
 bool SAVESTATE_IsComplete(std::string& error_out);
 bool SAVESTATE_CheckPendingRequest();
